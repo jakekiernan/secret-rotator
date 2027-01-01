@@ -24,7 +24,7 @@ You should receive an acknowledgement within seven days.
 - Secret values are written only to Kubernetes Secrets.
 - RotationPolicy status, events, and logs must not contain credential values.
 - The operator RBAC is limited to the resources it reconciles.
-- Production Vault access, when implemented, uses the Kubernetes auth method. Static Vault tokens are out of scope.
+- Vault access uses the Kubernetes auth method. Static Vault tokens are rejected.
 
 ## Out of scope reports
 

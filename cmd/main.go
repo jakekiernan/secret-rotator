@@ -36,9 +36,13 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	rotationv1alpha1 "github.com/jakekiernan/secret-rotator/api/v1alpha1"
+	"github.com/jakekiernan/secret-rotator/internal/audit"
 	"github.com/jakekiernan/secret-rotator/internal/controller"
+	_ "github.com/jakekiernan/secret-rotator/internal/metrics"
 	"github.com/jakekiernan/secret-rotator/internal/provider"
 	mockprovider "github.com/jakekiernan/secret-rotator/internal/provider/mock"
+	"github.com/jakekiernan/secret-rotator/internal/provider/vaultpg"
+	webhookprovider "github.com/jakekiernan/secret-rotator/internal/provider/webhook"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -184,14 +188,19 @@ func main() {
 		os.Exit(1)
 	}
 
+	vaultProvider := vaultpg.New()
+	vaultProvider.Client = mgr.GetClient()
 	providers := provider.Registry{
-		rotationv1alpha1.ProviderMock: mockprovider.New(),
+		rotationv1alpha1.ProviderMock:          mockprovider.New(),
+		rotationv1alpha1.ProviderVaultPostgres: vaultProvider,
+		rotationv1alpha1.ProviderWebhook:       webhookprovider.New(mgr.GetClient()),
 	}
 
 	if err := (&controller.RotationPolicyReconciler{
 		Client:    mgr.GetClient(),
 		Scheme:    mgr.GetScheme(),
 		Providers: providers,
+		Audit:     audit.New(nil),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "rotationpolicy")
 		os.Exit(1)

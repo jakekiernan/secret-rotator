@@ -29,6 +29,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/recorder"
 
 	rotationv1alpha1 "github.com/jakekiernan/secret-rotator/api/v1alpha1"
+	"github.com/jakekiernan/secret-rotator/internal/audit"
 	"github.com/jakekiernan/secret-rotator/internal/provider"
 	"github.com/jakekiernan/secret-rotator/internal/rotation"
 )
@@ -42,6 +43,7 @@ type RotationPolicyReconciler struct {
 	Recorder  recorder.EventRecorder
 	Providers provider.Registry
 	Engine    *rotation.Engine
+	Audit     *audit.Logger
 }
 
 // +kubebuilder:rbac:groups=rotation.secret-rotator.io,resources=rotationpolicies,verbs=get;list;watch;update;patch
@@ -88,6 +90,7 @@ func (r *RotationPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 			Client:    r.Client,
 			Providers: r.Providers,
 			Recorder:  r.Recorder,
+			Audit:     r.Audit,
 		}
 	}
 

@@ -23,6 +23,7 @@ import (
 
 	"github.com/google/uuid"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -30,6 +31,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/recorder"
 
 	rotationv1alpha1 "github.com/jakekiernan/secret-rotator/api/v1alpha1"
+	"github.com/jakekiernan/secret-rotator/internal/audit"
+	"github.com/jakekiernan/secret-rotator/internal/metrics"
 	"github.com/jakekiernan/secret-rotator/internal/provider"
 )
 
@@ -54,6 +57,7 @@ type Engine struct {
 	Clock     Clock
 	Prober    *Prober
 	Rollout   *Rollout
+	Audit     *audit.Logger
 }
 
 // Result is the outcome of one reconcile step.
@@ -94,6 +98,8 @@ func (e *Engine) Reconcile(ctx context.Context, policy *rotationv1alpha1.Rotatio
 		return Result{}, e.patchStatus(ctx, policy)
 	}
 
+	e.observeAges(policy, now)
+
 	switch policy.Status.Phase {
 	case rotationv1alpha1.PhaseRollingOut:
 		return e.stepRollingOut(ctx, policy, now)
@@ -107,7 +113,15 @@ func (e *Engine) Reconcile(ctx context.Context, policy *rotationv1alpha1.Rotatio
 		return e.stepRollback(ctx, policy, now)
 	}
 
-	if !Due(policy, now) {
+	due := Due(policy, now)
+	if !due && !policy.Spec.Paused {
+		missing, err := targetSecretMissing(ctx, e.Client, policy)
+		if err != nil {
+			return Result{}, err
+		}
+		due = missing
+	}
+	if !due {
 		if policy.Status.Phase == rotationv1alpha1.PhaseDegraded {
 			return e.requeueDegraded(ctx, policy, now)
 		}
@@ -178,6 +192,7 @@ func (e *Engine) startRotation(ctx context.Context, policy *rotationv1alpha1.Rot
 	policy.Status.LastError = ""
 	policy.Status.ObservedGeneration = policy.Generation
 	e.event(policy, corev1.EventTypeNormal, "CredentialIssued", "issued a new credential and updated the target Secret")
+	e.audit(policy, "issue", "success", cred.ID, "issued a new credential")
 
 	if bootstrap {
 		return e.finishSuccess(ctx, policy, now, "bootstrapped initial credential")
@@ -276,6 +291,9 @@ func (e *Engine) stepRevoke(ctx context.Context, policy *rotationv1alpha1.Rotati
 	}
 	if policy.Status.PreviousCredentialID != "" {
 		if err := prov.Revoke(ctx, policy, policy.Status.PreviousCredentialID); err != nil {
+			if policy.Status.LastError != "revoke previous credential failed" {
+				metrics.FailuresTotal.WithLabelValues(string(policy.Spec.Provider.Type), "revoke").Inc()
+			}
 			policy.Status.LastError = "revoke previous credential failed"
 			e.event(policy, corev1.EventTypeWarning, "RevokeFailed", "failed to revoke previous credential")
 			if statusErr := e.patchStatus(ctx, policy); statusErr != nil {
@@ -318,11 +336,14 @@ func (e *Engine) stepRollback(ctx context.Context, policy *rotationv1alpha1.Rota
 	e.setCondition(policy, rotationv1alpha1.ConditionReady, metav1.ConditionFalse, "RolledBack", "previous credential restored")
 	e.setCondition(policy, rotationv1alpha1.ConditionRotating, metav1.ConditionFalse, "RolledBack", "rotation aborted")
 	e.event(policy, corev1.EventTypeWarning, "RolledBack", "restored the previous credential after a failed rotation")
+	metrics.RotationsTotal.WithLabelValues("rollback", string(policy.Spec.Provider.Type)).Inc()
+	metrics.FailuresTotal.WithLabelValues(string(policy.Spec.Provider.Type), "verification").Inc()
+	e.audit(policy, "rollback", "success", policy.Status.CurrentCredentialID, "restored previous credential")
 	_ = e.rollout().Apply(ctx, policy, now)
-	_ = clearRotateNow(ctx, e.Client, policy)
 	if err := e.patchStatus(ctx, policy); err != nil {
 		return Result{}, err
 	}
+	_ = clearRotateNow(ctx, e.Client, policy)
 	return Result{RequeueAfter: time.Minute}, nil
 }
 
@@ -343,10 +364,14 @@ func (e *Engine) finishSuccess(ctx context.Context, policy *rotationv1alpha1.Rot
 	e.setCondition(policy, rotationv1alpha1.ConditionRotating, metav1.ConditionFalse, "RotationSucceeded", msg)
 	e.setCondition(policy, rotationv1alpha1.ConditionDegraded, metav1.ConditionFalse, "RotationSucceeded", msg)
 	e.event(policy, corev1.EventTypeNormal, "RotationSucceeded", msg)
-	if err := clearRotateNow(ctx, e.Client, policy); err != nil {
+	metrics.RotationsTotal.WithLabelValues("success", string(policy.Spec.Provider.Type)).Inc()
+	metrics.CredentialAgeSeconds.WithLabelValues(policy.Namespace, policy.Name).Set(0)
+	metrics.TimeSinceLastRotationSeconds.WithLabelValues(policy.Namespace, policy.Name).Set(0)
+	e.audit(policy, "rotate", "success", policy.Status.CurrentCredentialID, msg)
+	if err := e.patchStatus(ctx, policy); err != nil {
 		return Result{}, err
 	}
-	if err := e.patchStatus(ctx, policy); err != nil {
+	if err := clearRotateNow(ctx, e.Client, policy); err != nil {
 		return Result{}, err
 	}
 	wait := requeueSoon
@@ -361,6 +386,9 @@ func (e *Engine) failIdle(ctx context.Context, policy *rotationv1alpha1.Rotation
 	policy.Status.Phase = rotationv1alpha1.PhaseIdle
 	e.setCondition(policy, rotationv1alpha1.ConditionReady, metav1.ConditionFalse, "RotationFailed", err.Error())
 	e.event(policy, corev1.EventTypeWarning, "RotationFailed", err.Error())
+	metrics.RotationsTotal.WithLabelValues("failure", string(policy.Spec.Provider.Type)).Inc()
+	metrics.FailuresTotal.WithLabelValues(string(policy.Spec.Provider.Type), "issue").Inc()
+	e.audit(policy, "rotate", "failure", "", err.Error())
 	if statusErr := e.patchStatus(ctx, policy); statusErr != nil {
 		return Result{}, statusErr
 	}
@@ -368,17 +396,23 @@ func (e *Engine) failIdle(ctx context.Context, policy *rotationv1alpha1.Rotation
 }
 
 func (e *Engine) patchStatus(ctx context.Context, policy *rotationv1alpha1.RotationPolicy) error {
-	latest := &rotationv1alpha1.RotationPolicy{}
 	key := client.ObjectKeyFromObject(policy)
-	if err := e.Client.Get(ctx, key, latest); err != nil {
-		return err
+	for range 5 {
+		latest := &rotationv1alpha1.RotationPolicy{}
+		if err := e.Client.Get(ctx, key, latest); err != nil {
+			return err
+		}
+		latest.Status = policy.Status
+		if err := e.Client.Status().Update(ctx, latest); err != nil {
+			if apierrors.IsConflict(err) {
+				continue
+			}
+			return err
+		}
+		policy.ResourceVersion = latest.ResourceVersion
+		return nil
 	}
-	latest.Status = policy.Status
-	if err := e.Client.Status().Update(ctx, latest); err != nil {
-		return err
-	}
-	policy.ResourceVersion = latest.ResourceVersion
-	return nil
+	return fmt.Errorf("update status: conflict")
 }
 
 func (e *Engine) setCondition(policy *rotationv1alpha1.RotationPolicy, condType string, status metav1.ConditionStatus, reason, message string) {
@@ -388,6 +422,35 @@ func (e *Engine) setCondition(policy *rotationv1alpha1.RotationPolicy, condType 
 		Reason:             reason,
 		Message:            message,
 		ObservedGeneration: policy.Generation,
+	})
+}
+
+func (e *Engine) observeAges(policy *rotationv1alpha1.RotationPolicy, now time.Time) {
+	if policy.Status.LastRotationTime == nil {
+		return
+	}
+	age := now.Sub(policy.Status.LastRotationTime.Time).Seconds()
+	if age < 0 {
+		age = 0
+	}
+	metrics.CredentialAgeSeconds.WithLabelValues(policy.Namespace, policy.Name).Set(age)
+	metrics.TimeSinceLastRotationSeconds.WithLabelValues(policy.Namespace, policy.Name).Set(age)
+}
+
+func (e *Engine) audit(policy *rotationv1alpha1.RotationPolicy, action, result, credentialID, message string) {
+	if e.Audit == nil {
+		return
+	}
+	e.Audit.Write(audit.Event{
+		Time:         e.now(),
+		RotationID:   policy.Status.LastRotationID,
+		Namespace:    policy.Namespace,
+		Policy:       policy.Name,
+		Provider:     string(policy.Spec.Provider.Type),
+		Action:       action,
+		Result:       result,
+		CredentialID: credentialID,
+		Message:      message,
 	})
 }
 

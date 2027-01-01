@@ -2,7 +2,7 @@
 
 secret-rotator is a Kubernetes operator that rotates database and API credentials without taking the application down. It issues a new credential, keeps the previous credential valid through a grace period, verifies application health, and only then revokes the old credential. If verification fails, it restores the previous credential and marks the policy Degraded. Secret values never appear in logs, events, metrics labels, or custom resource status.
 
-This repository is a v1 implementation. The current release rotates synthetic credentials with the mock provider, including the dual-credential flow and rollback. Vault PostgreSQL, the webhook provider, Prometheus metrics, and the Helm chart land in later milestones.
+The operator rotates credentials with a mock provider, a Vault PostgreSQL provider, and a generic webhook provider. Vault access uses the Kubernetes auth method and rejects static Vault tokens. A Helm chart is included under `charts/secret-rotator`.
 
 ## Why rotation breaks applications
 
@@ -48,12 +48,16 @@ flowchart LR
   C[Controller]
   E[State machine]
   M[Mock provider]
+  V[Vault PostgreSQL provider]
+  H[Webhook provider]
   S[Target Secret]
   W[Workload]
   P[Probe]
 
   RP --> C --> E
   E --> M
+  E --> V
+  E --> H
   E --> S
   E --> W
   E --> P
@@ -90,7 +94,7 @@ make test
 make coverage
 ```
 
-Latest local coverage from `make test`: **37.2%** of statements. The uncovered remainder is mostly generated API code, `cmd/main.go`, and e2e helpers.
+Latest local coverage from `make test`: **41.6%** of statements. The uncovered remainder is mostly generated API code, `cmd/main.go`, and e2e helpers.
 
 ## RotationPolicy
 
@@ -119,7 +123,7 @@ spec:
 | Field | Purpose |
 | --- | --- |
 | `spec.targetSecret` | Secret name and optional key names. Defaults: `username`, `password`, `previous-username`, `previous-password`. |
-| `spec.provider.type` | `mock` is implemented. `vaultPostgres` and `webhook` are reserved on the CRD and rejected until those providers are enabled. |
+| `spec.provider.type` | `mock`, `vaultPostgres`, or `webhook`. |
 | `spec.schedule` | Exactly one of `interval` or `cron` (UTC, five fields). |
 | `spec.gracePeriod` | How long the previous credential stays valid after a successful probe. |
 | `spec.rollout.strategy` | `rollingRestart`, `hotReload`, or `none`. Restart and hot-reload require `workloadRef`. |
@@ -129,6 +133,17 @@ spec:
 Annotate a policy with `secret-rotator.io/rotate-now=true` to rotate immediately.
 
 During grace, the Secret contains both current and previous keys. Applications that read only `username`/`password` keep working.
+
+## Metrics
+
+| Metric | Type | Meaning |
+| --- | --- | --- |
+| `secret_rotator_rotations_total` | counter | Rotation attempts by result and provider |
+| `secret_rotator_failures_total` | counter | Failed rotations by provider and reason |
+| `secret_rotator_credential_age_seconds` | gauge | Age of the current credential |
+| `secret_rotator_time_since_last_rotation_seconds` | gauge | Seconds since the last successful rotation |
+
+The operator also writes JSON-lines audit events to stdout. Each event includes the rotation ID, policy, provider, action, and credential ID. It does not include secret values.
 
 ## Security defaults
 
@@ -147,6 +162,14 @@ make demo
 ```
 
 Kind e2e tests (`make test-e2e`) require Docker, kind, and kubectl. CI runs them on every pull request.
+
+The Vault demo needs the same tools:
+
+```bash
+make demo-kind
+```
+
+That target creates a kind cluster, starts Vault dev mode and PostgreSQL with synthetic credentials, deploys the operator, and runs a Vault-backed rotation. It does not print secret values.
 
 ## License
 

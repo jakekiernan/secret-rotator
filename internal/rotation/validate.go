@@ -56,6 +56,13 @@ func ValidateSpec(spec rotationv1alpha1.RotationPolicySpec) error {
 		if spec.Provider.VaultPostgres.CredentialsType != "dynamic" && spec.Provider.VaultPostgres.CredentialsType != "static" {
 			return fmt.Errorf("spec.provider.vaultPostgres.credentialsType must be dynamic or static")
 		}
+		if spec.Provider.VaultPostgres.CredentialsType == "static" &&
+			(spec.Provider.VaultPostgres.CurrentRole == "" || spec.Provider.VaultPostgres.NextRole == "") {
+			return fmt.Errorf("static vaultPostgres rotation requires currentRole and nextRole")
+		}
+		if spec.Provider.VaultPostgres.CredentialsType == "dynamic" && spec.Provider.VaultPostgres.CurrentRole == "" {
+			return fmt.Errorf("spec.provider.vaultPostgres.currentRole is required")
+		}
 	case rotationv1alpha1.ProviderWebhook:
 		if spec.Provider.Webhook == nil {
 			return fmt.Errorf("spec.provider.webhook is required")
