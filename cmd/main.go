@@ -36,7 +36,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	rotationv1alpha1 "github.com/jakekiernan/secret-rotator/api/v1alpha1"
+	"github.com/jakekiernan/secret-rotator/internal/audit"
 	"github.com/jakekiernan/secret-rotator/internal/controller"
+	_ "github.com/jakekiernan/secret-rotator/internal/metrics"
 	"github.com/jakekiernan/secret-rotator/internal/provider"
 	mockprovider "github.com/jakekiernan/secret-rotator/internal/provider/mock"
 	"github.com/jakekiernan/secret-rotator/internal/provider/vaultpg"
@@ -194,6 +196,7 @@ func main() {
 		Client:    mgr.GetClient(),
 		Scheme:    mgr.GetScheme(),
 		Providers: providers,
+		Audit:     audit.New(nil),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "rotationpolicy")
 		os.Exit(1)
