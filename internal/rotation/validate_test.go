@@ -118,6 +118,23 @@ func TestValidateSpec(t *testing.T) {
 			},
 			wantErr: true,
 		},
+		{
+			name: "rejects sql canary without host",
+			mutate: func(s *rotationv1alpha1.RotationPolicySpec) {
+				s.Canary = rotationv1alpha1.CanarySpec{Type: rotationv1alpha1.CanarySQL}
+			},
+			wantErr: true,
+		},
+		{
+			name: "rejects http canary file url",
+			mutate: func(s *rotationv1alpha1.RotationPolicySpec) {
+				s.Canary = rotationv1alpha1.CanarySpec{
+					Type: rotationv1alpha1.CanaryHTTP,
+					HTTP: &rotationv1alpha1.HTTPCanarySpec{URL: "file:///etc/passwd"},
+				}
+			},
+			wantErr: true,
+		},
 	}
 
 	for _, tt := range tests {

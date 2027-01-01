@@ -367,6 +367,134 @@ func TestEngineUpdatesCredentialAgeGauges(t *testing.T) {
 	}
 }
 
+func TestEngineCanaryFailureDoesNotUpdateSecret(t *testing.T) {
+	ctx := context.Background()
+	scheme := testScheme(t)
+	policy := newPolicy()
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&rotationv1alpha1.RotationPolicy{}).
+		WithObjects(policy).
+		Build()
+
+	mockProv := mock.New()
+	engine := &Engine{
+		Client:    c,
+		Providers: provider.Registry{rotationv1alpha1.ProviderMock: mockProv},
+		Clock:     &stepClock{t: time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)},
+	}
+	if err := reconcileUntil(ctx, t, c, engine, policy.Namespace, policy.Name, rotationv1alpha1.PhaseIdle, 8); err != nil {
+		t.Fatal(err)
+	}
+
+	secret := &corev1.Secret{}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: testNamespace, Name: testName}, secret); err != nil {
+		t.Fatal(err)
+	}
+	originalPassword := string(secret.Data["password"])
+	originalID := secret.Annotations[rotationv1alpha1.AnnotationCredentialID]
+
+	latest := &rotationv1alpha1.RotationPolicy{}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: testNamespace, Name: testName}, latest); err != nil {
+		t.Fatal(err)
+	}
+	latest.Spec.Canary = rotationv1alpha1.CanarySpec{Type: rotationv1alpha1.CanaryMock}
+	latest.Spec.Provider.Mock.FailCanary = true
+	latest.Annotations = map[string]string{rotationv1alpha1.AnnotationRotateNow: rotateNow}
+	if err := c.Update(ctx, latest); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := engine.Reconcile(ctx, latest); err != nil {
+		t.Fatal(err)
+	}
+
+	unchanged := &corev1.Secret{}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: testNamespace, Name: testName}, unchanged); err != nil {
+		t.Fatal(err)
+	}
+	if string(unchanged.Data["password"]) != originalPassword {
+		t.Fatal("canary failure updated the target Secret")
+	}
+	if unchanged.Annotations[rotationv1alpha1.AnnotationCredentialID] != originalID {
+		t.Fatal("canary failure changed the credential id")
+	}
+
+	status := &rotationv1alpha1.RotationPolicy{}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: testNamespace, Name: testName}, status); err != nil {
+		t.Fatal(err)
+	}
+	if status.Status.LastError != "canary verification failed" {
+		t.Fatalf("lastError = %q", status.Status.LastError)
+	}
+	if mockProv.IssuedCount() != 1 {
+		t.Fatalf("issued count = %d, want unused credential revoked", mockProv.IssuedCount())
+	}
+}
+
+func TestEngineCanarySuccessPublishesSecret(t *testing.T) {
+	ctx := context.Background()
+	scheme := testScheme(t)
+	policy := newPolicy()
+	policy.Spec.Canary = rotationv1alpha1.CanarySpec{Type: rotationv1alpha1.CanaryMock}
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&rotationv1alpha1.RotationPolicy{}).
+		WithObjects(policy).
+		Build()
+
+	engine := &Engine{
+		Client:    c,
+		Providers: provider.Registry{rotationv1alpha1.ProviderMock: mock.New()},
+		Clock:     &stepClock{t: time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)},
+	}
+	if err := reconcileUntil(ctx, t, c, engine, policy.Namespace, policy.Name, rotationv1alpha1.PhaseIdle, 8); err != nil {
+		t.Fatal(err)
+	}
+	secret := &corev1.Secret{}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: testNamespace, Name: testName}, secret); err != nil {
+		t.Fatal(err)
+	}
+	if len(secret.Data["password"]) == 0 {
+		t.Fatal("successful canary did not publish a credential")
+	}
+}
+
+func TestEngineDryRunDoesNotWriteSecret(t *testing.T) {
+	ctx := context.Background()
+	scheme := testScheme(t)
+	policy := newPolicy()
+	policy.Spec.DryRun = true
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&rotationv1alpha1.RotationPolicy{}).
+		WithObjects(policy).
+		Build()
+
+	engine := &Engine{
+		Client:    c,
+		Providers: provider.Registry{rotationv1alpha1.ProviderMock: mock.New()},
+		Clock:     &stepClock{t: time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)},
+	}
+	if _, err := engine.Reconcile(ctx, policy); err != nil {
+		t.Fatal(err)
+	}
+	secret := &corev1.Secret{}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: testNamespace, Name: testName}, secret); err == nil {
+		t.Fatal("dry-run wrote a target Secret")
+	}
+	status := &rotationv1alpha1.RotationPolicy{}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: testNamespace, Name: testName}, status); err != nil {
+		t.Fatal(err)
+	}
+	if status.Status.Phase != rotationv1alpha1.PhaseDryRun {
+		t.Fatalf("phase = %s", status.Status.Phase)
+	}
+	if status.Status.DryRunPreview == "" {
+		t.Fatal("expected dry-run preview")
+	}
+}
+
 func TestEngineIssueFailureDoesNotWriteSecret(t *testing.T) {
 	ctx := context.Background()
 	scheme := testScheme(t)

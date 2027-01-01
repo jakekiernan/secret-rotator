@@ -1,0 +1,52 @@
+{{- if .Values.webhook.enabled }}
+{{- $secretName := printf "%s-webhook-certs" .Values.serviceAccount.name }}
+{{- $existing := lookup "v1" "Secret" .Release.Namespace $secretName }}
+{{- $caCert := "" }}
+{{- $tlsCert := "" }}
+{{- $tlsKey := "" }}
+{{- if and $existing $existing.data (index $existing.data "tls.crt") (index $existing.data "tls.key") (index $existing.data "ca.crt") }}
+{{- $caCert = index $existing.data "ca.crt" | b64dec }}
+{{- $tlsCert = index $existing.data "tls.crt" | b64dec }}
+{{- $tlsKey = index $existing.data "tls.key" | b64dec }}
+{{- else }}
+{{- $ca := genCA "secret-rotator-webhook-ca" 3650 }}
+{{- $cn := printf "%s-webhook.%s.svc" .Values.serviceAccount.name .Release.Namespace }}
+{{- $alt := list $cn (printf "%s.cluster.local" $cn) }}
+{{- $signed := genSignedCert $cn nil $alt 3650 $ca }}
+{{- $caCert = $ca.Cert }}
+{{- $tlsCert = $signed.Cert }}
+{{- $tlsKey = $signed.Key }}
+{{- end }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $secretName }}
+type: Opaque
+data:
+  ca.crt: {{ $caCert | b64enc }}
+  tls.crt: {{ $tlsCert | b64enc }}
+  tls.key: {{ $tlsKey | b64enc }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: {{ .Values.serviceAccount.name }}-validating-webhook
+webhooks:
+  - name: vrotationpolicy.rotation.secret-rotator.io
+    admissionReviewVersions: ["v1"]
+    sideEffects: None
+    failurePolicy: Fail
+    timeoutSeconds: 10
+    clientConfig:
+      service:
+        name: {{ .Values.serviceAccount.name }}-webhook
+        namespace: {{ .Release.Namespace }}
+        path: /validate-rotation-secret-rotator-io-v1alpha1-rotationpolicy
+      caBundle: {{ $caCert | b64enc }}
+    rules:
+      - apiGroups: ["rotation.secret-rotator.io"]
+        apiVersions: ["v1alpha1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["rotationpolicies"]
+        scope: Namespaced
+{{- end }}

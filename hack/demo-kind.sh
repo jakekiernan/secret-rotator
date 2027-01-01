@@ -171,7 +171,9 @@ vault write auth/kubernetes/role/secret-rotator \
 EOF
 
 make -C "$ROOT" install
+bash "$ROOT/hack/ensure-webhook-certs.sh"
 make -C "$ROOT" deploy IMG="$IMG"
+PATCH_WEBHOOK_CA=true bash "$ROOT/hack/ensure-webhook-certs.sh"
 kubectl -n secret-rotator-system rollout status deploy/secret-rotator-controller-manager --timeout=180s
 
 kubectl apply -f - <<EOF
@@ -196,6 +198,14 @@ spec:
   gracePeriod: 10s
   rollout:
     strategy: none
+  canary:
+    type: sql
+    sql:
+      host: ${PG_HOST}
+      port: 5432
+      database: payments
+      sslMode: disable
+    timeout: 15s
   verification:
     type: secretKeys
     timeout: 30s

@@ -44,12 +44,22 @@ var _ = Describe("Mock rotation", Ordered, func() {
 		_, err := utils.Run(execMake("install"))
 		Expect(err).NotTo(HaveOccurred())
 
+		By("creating webhook serving certificates")
+		_, err = utils.Run(exec.Command("bash", "hack/ensure-webhook-certs.sh"))
+		Expect(err).NotTo(HaveOccurred())
+
 		By("deploying the operator")
 		_, err = utils.Run(execMake("deploy", "IMG="+managerImage))
 		Expect(err).NotTo(HaveOccurred())
 
+		By("injecting the webhook CA bundle")
+		cmd := exec.Command("bash", "hack/ensure-webhook-certs.sh")
+		cmd.Env = append(cmd.Environ(), "PATCH_WEBHOOK_CA=true")
+		_, err = utils.Run(cmd)
+		Expect(err).NotTo(HaveOccurred())
+
 		By("waiting for the operator to become available")
-		cmd := exec.Command("kubectl", "wait", "--for=condition=Available",
+		cmd = exec.Command("kubectl", "wait", "--for=condition=Available",
 			"deployment/secret-rotator-controller-manager",
 			"-n", operatorNamespace, "--timeout=3m")
 		_, err = utils.Run(cmd)
@@ -131,5 +141,90 @@ spec:
 			"-n", operatorNamespace, "deployment/secret-rotator-controller-manager"))
 		Expect(err).NotTo(HaveOccurred())
 		Expect(logs).NotTo(ContainSubstring(first))
+	})
+
+	It("rejects an unsafe RotationPolicy", func() {
+		manifest := `
+apiVersion: rotation.secret-rotator.io/v1alpha1
+kind: RotationPolicy
+metadata:
+  name: aggressive-cron
+  namespace: rotation-demo
+spec:
+  targetSecret:
+    name: aggressive-cron
+  provider:
+    type: mock
+  schedule:
+    cron: "* * * * *"
+  gracePeriod: 2s
+  rollout:
+    strategy: none
+`
+		cmd := exec.Command("kubectl", "apply", "-f", "-")
+		cmd.Stdin = strings.NewReader(manifest)
+		_, err := utils.Run(cmd)
+		Expect(err).To(HaveOccurred())
+	})
+
+	It("aborts rotation when the canary rejects the new credential", func() {
+		manifest := `
+apiVersion: rotation.secret-rotator.io/v1alpha1
+kind: RotationPolicy
+metadata:
+  name: canary-db
+  namespace: rotation-demo
+spec:
+  targetSecret:
+    name: canary-db
+  provider:
+    type: mock
+    mock:
+      usernamePrefix: canary
+  schedule:
+    interval: 24h
+  gracePeriod: 2s
+  rollout:
+    strategy: none
+  canary:
+    type: mock
+  verification:
+    type: mock
+    timeout: 10s
+`
+		cmd := exec.Command("kubectl", "apply", "-f", "-")
+		cmd.Stdin = strings.NewReader(manifest)
+		_, err := utils.Run(cmd)
+		Expect(err).NotTo(HaveOccurred())
+
+		Eventually(func(g Gomega) {
+			out, err := utils.Run(exec.Command("kubectl", "get", "secret", "canary-db",
+				"-n", appNamespace, "-o", "jsonpath={.data.password}"))
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(out).NotTo(BeEmpty())
+		}, 2*time.Minute, 2*time.Second).Should(Succeed())
+
+		before, err := utils.Run(exec.Command("kubectl", "get", "secret", "canary-db",
+			"-n", appNamespace, "-o", "jsonpath={.data.password}"))
+		Expect(err).NotTo(HaveOccurred())
+
+		_, err = utils.Run(exec.Command("kubectl", "patch", "rotationpolicy", "canary-db",
+			"-n", appNamespace, "--type=merge", "-p",
+			`{"spec":{"provider":{"mock":{"failCanary":true}}}}`))
+		Expect(err).NotTo(HaveOccurred())
+		_, err = utils.Run(exec.Command("kubectl", "annotate", "rotationpolicy", "canary-db",
+			"-n", appNamespace, "secret-rotator.io/rotate-now=true", "--overwrite"))
+		Expect(err).NotTo(HaveOccurred())
+
+		Eventually(func(g Gomega) {
+			lastError, err := utils.Run(exec.Command("kubectl", "get", "rotationpolicy", "canary-db",
+				"-n", appNamespace, "-o", "jsonpath={.status.lastError}"))
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(lastError).To(Equal("canary verification failed"))
+			current, err := utils.Run(exec.Command("kubectl", "get", "secret", "canary-db",
+				"-n", appNamespace, "-o", "jsonpath={.data.password}"))
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(current).To(Equal(before))
+		}, 2*time.Minute, 2*time.Second).Should(Succeed())
 	})
 })
