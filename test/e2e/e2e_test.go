@@ -53,17 +53,39 @@ var _ = Describe("Mock rotation", Ordered, func() {
 		Expect(err).NotTo(HaveOccurred())
 
 		By("injecting the webhook CA bundle")
-		cmd := exec.Command("bash", "hack/ensure-webhook-certs.sh")
-		cmd.Env = append(cmd.Environ(), "PATCH_WEBHOOK_CA=true")
-		_, err = utils.Run(cmd)
+		_, err = utils.Run(exec.Command("bash", "hack/ensure-webhook-certs.sh", "--patch-ca"))
 		Expect(err).NotTo(HaveOccurred())
 
 		By("waiting for the operator to become available")
-		cmd = exec.Command("kubectl", "wait", "--for=condition=Available",
+		_, err = utils.Run(exec.Command("kubectl", "wait", "--for=condition=Available",
 			"deployment/secret-rotator-controller-manager",
-			"-n", operatorNamespace, "--timeout=3m")
-		_, err = utils.Run(cmd)
+			"-n", operatorNamespace, "--timeout=3m"))
 		Expect(err).NotTo(HaveOccurred())
+
+		By("waiting for the validating webhook to accept requests")
+		Eventually(func(g Gomega) {
+			manifest := `
+apiVersion: rotation.secret-rotator.io/v1alpha1
+kind: RotationPolicy
+metadata:
+  name: webhook-ready
+  namespace: default
+spec:
+  targetSecret:
+    name: webhook-ready
+  provider:
+    type: mock
+  schedule:
+    interval: 24h
+  gracePeriod: 2s
+  rollout:
+    strategy: none
+`
+			cmd := exec.Command("kubectl", "apply", "--dry-run=server", "-f", "-")
+			cmd.Stdin = strings.NewReader(manifest)
+			_, err := utils.Run(cmd)
+			g.Expect(err).NotTo(HaveOccurred())
+		}, 2*time.Minute, 2*time.Second).Should(Succeed())
 
 		By("creating the application namespace")
 		_, err = utils.Run(exec.Command("kubectl", "create", "ns", appNamespace))

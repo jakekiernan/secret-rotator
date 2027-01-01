@@ -7,6 +7,11 @@ NAMESPACE="${WEBHOOK_NAMESPACE:-secret-rotator-system}"
 SECRET_NAME="${WEBHOOK_SECRET:-webhook-server-cert}"
 SERVICE_NAME="${WEBHOOK_SERVICE:-secret-rotator-webhook-service}"
 CONFIG_NAME="${WEBHOOK_CONFIG:-secret-rotator-validating-webhook-configuration}"
+PATCH_CA="${PATCH_WEBHOOK_CA:-false}"
+
+if [ "${1:-}" = "--patch-ca" ]; then
+  PATCH_CA=true
+fi
 
 need() { command -v "$1" >/dev/null || { echo "missing $1"; exit 1; }; }
 need kubectl
@@ -39,8 +44,22 @@ EOF
     --from-file=ca.crt="$tmpdir/ca.crt"
 fi
 
-if [ "${PATCH_WEBHOOK_CA:-false}" = "true" ]; then
+if [ "$PATCH_CA" = "true" ]; then
   ca_bundle="$(kubectl -n "$NAMESPACE" get secret "$SECRET_NAME" -o jsonpath='{.data.ca\.crt}')"
-  kubectl patch validatingwebhookconfiguration "$CONFIG_NAME" --type='json' \
-    -p="[{\"op\":\"add\",\"path\":\"/webhooks/0/clientConfig/caBundle\",\"value\":\"${ca_bundle}\"}]"
+  if [ -z "$ca_bundle" ]; then
+    echo "webhook CA bundle is empty"
+    exit 1
+  fi
+  if kubectl get validatingwebhookconfiguration "$CONFIG_NAME" -o jsonpath='{.webhooks[0].clientConfig.caBundle}' | grep -q .; then
+    kubectl patch validatingwebhookconfiguration "$CONFIG_NAME" --type='json' \
+      -p="[{\"op\":\"replace\",\"path\":\"/webhooks/0/clientConfig/caBundle\",\"value\":\"${ca_bundle}\"}]"
+  else
+    kubectl patch validatingwebhookconfiguration "$CONFIG_NAME" --type='json' \
+      -p="[{\"op\":\"add\",\"path\":\"/webhooks/0/clientConfig/caBundle\",\"value\":\"${ca_bundle}\"}]"
+  fi
+  patched="$(kubectl get validatingwebhookconfiguration "$CONFIG_NAME" -o jsonpath='{.webhooks[0].clientConfig.caBundle}')"
+  if [ -z "$patched" ]; then
+    echo "webhook CA bundle was not applied"
+    exit 1
+  fi
 fi

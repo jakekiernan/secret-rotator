@@ -173,7 +173,7 @@ EOF
 make -C "$ROOT" install
 bash "$ROOT/hack/ensure-webhook-certs.sh"
 make -C "$ROOT" deploy IMG="$IMG"
-PATCH_WEBHOOK_CA=true bash "$ROOT/hack/ensure-webhook-certs.sh"
+bash "$ROOT/hack/ensure-webhook-certs.sh" --patch-ca
 kubectl -n secret-rotator-system rollout status deploy/secret-rotator-controller-manager --timeout=180s
 
 kubectl apply -f - <<EOF
