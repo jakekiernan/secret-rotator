@@ -2,7 +2,7 @@
 
 secret-rotator is a Kubernetes operator that rotates database and API credentials without taking the application down. It issues a new credential, keeps the previous credential valid through a grace period, verifies application health, and only then revokes the old credential. If verification fails, it restores the previous credential and marks the policy Degraded. Secret values never appear in logs, events, metrics labels, or custom resource status.
 
-The operator currently rotates credentials with the mock provider and the Vault PostgreSQL provider. The Vault provider authenticates with the Kubernetes auth method and rejects static Vault tokens. The webhook provider, Prometheus metrics, and Helm chart land in later milestones.
+The operator rotates credentials with a mock provider, a Vault PostgreSQL provider, and a generic webhook provider. Vault access uses the Kubernetes auth method and rejects static Vault tokens. A Helm chart is included under `charts/secret-rotator`.
 
 ## Why rotation breaks applications
 
@@ -90,7 +90,7 @@ make test
 make coverage
 ```
 
-Latest local coverage from `make test`: **40.3%** of statements. The uncovered remainder is mostly generated API code, `cmd/main.go`, and e2e helpers.
+Latest local coverage from `make test`: **41.6%** of statements. The uncovered remainder is mostly generated API code, `cmd/main.go`, and e2e helpers.
 
 ## RotationPolicy
 
@@ -119,7 +119,7 @@ spec:
 | Field | Purpose |
 | --- | --- |
 | `spec.targetSecret` | Secret name and optional key names. Defaults: `username`, `password`, `previous-username`, `previous-password`. |
-| `spec.provider.type` | `mock` is implemented. `vaultPostgres` and `webhook` are reserved on the CRD and rejected until those providers are enabled. |
+| `spec.provider.type` | `mock`, `vaultPostgres`, or `webhook`. |
 | `spec.schedule` | Exactly one of `interval` or `cron` (UTC, five fields). |
 | `spec.gracePeriod` | How long the previous credential stays valid after a successful probe. |
 | `spec.rollout.strategy` | `rollingRestart`, `hotReload`, or `none`. Restart and hot-reload require `workloadRef`. |
