@@ -188,9 +188,11 @@ func main() {
 		os.Exit(1)
 	}
 
+	vaultProvider := vaultpg.New()
+	vaultProvider.Client = mgr.GetClient()
 	providers := provider.Registry{
 		rotationv1alpha1.ProviderMock:          mockprovider.New(),
-		rotationv1alpha1.ProviderVaultPostgres: vaultpg.New(),
+		rotationv1alpha1.ProviderVaultPostgres: vaultProvider,
 		rotationv1alpha1.ProviderWebhook:       webhookprovider.New(mgr.GetClient()),
 	}
 

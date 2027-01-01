@@ -48,12 +48,16 @@ flowchart LR
   C[Controller]
   E[State machine]
   M[Mock provider]
+  V[Vault PostgreSQL provider]
+  H[Webhook provider]
   S[Target Secret]
   W[Workload]
   P[Probe]
 
   RP --> C --> E
   E --> M
+  E --> V
+  E --> H
   E --> S
   E --> W
   E --> P

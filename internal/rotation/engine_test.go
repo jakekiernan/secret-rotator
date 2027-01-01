@@ -30,15 +30,19 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
+	dto "github.com/prometheus/client_model/go"
+
 	rotationv1alpha1 "github.com/jakekiernan/secret-rotator/api/v1alpha1"
+	"github.com/jakekiernan/secret-rotator/internal/metrics"
 	"github.com/jakekiernan/secret-rotator/internal/provider"
 	"github.com/jakekiernan/secret-rotator/internal/provider/mock"
 )
 
 const (
-	testNamespace = "demo"
-	testName      = "app-db"
-	rotateNow     = rotationv1alpha1.AnnotationEnabled
+	testNamespace      = "demo"
+	testName           = "app-db"
+	rotateNow          = rotationv1alpha1.AnnotationEnabled
+	verificationFailed = "verification failed"
 )
 
 type stepClock struct{ t time.Time }
@@ -173,6 +177,7 @@ func TestEngineRollbackOnVerificationFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	originalPassword := string(secret.Data["password"])
+	originalID := secret.Annotations[rotationv1alpha1.AnnotationCredentialID]
 
 	latest := &rotationv1alpha1.RotationPolicy{}
 	if err := c.Get(ctx, types.NamespacedName{Namespace: testNamespace, Name: testName}, latest); err != nil {
@@ -203,6 +208,163 @@ func TestEngineRollbackOnVerificationFailure(t *testing.T) {
 	if status.Status.Phase != rotationv1alpha1.PhaseDegraded {
 		t.Fatalf("phase = %s", status.Status.Phase)
 	}
+	if status.Status.LastError != verificationFailed {
+		t.Fatalf("lastError = %q", status.Status.LastError)
+	}
+	if status.Status.CurrentCredentialID != originalID {
+		t.Fatalf("currentCredentialID = %q, want restored id %q", status.Status.CurrentCredentialID, originalID)
+	}
+	if rolled.Annotations[rotationv1alpha1.AnnotationCredentialID] != originalID {
+		t.Fatal("secret annotation does not match restored credential id")
+	}
+}
+
+func TestEngineRollbackRetryKeepsRestoredStatus(t *testing.T) {
+	ctx := context.Background()
+	scheme := testScheme(t)
+	policy := newPolicy()
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&rotationv1alpha1.RotationPolicy{}).
+		WithObjects(policy).
+		Build()
+
+	engine := &Engine{
+		Client:    c,
+		Providers: provider.Registry{rotationv1alpha1.ProviderMock: mock.New()},
+		Clock:     &stepClock{t: time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)},
+	}
+	if err := reconcileUntil(ctx, t, c, engine, policy.Namespace, policy.Name, rotationv1alpha1.PhaseIdle, 8); err != nil {
+		t.Fatal(err)
+	}
+
+	before := &rotationv1alpha1.RotationPolicy{}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: testNamespace, Name: testName}, before); err != nil {
+		t.Fatal(err)
+	}
+	originalID := before.Status.CurrentCredentialID
+
+	latest := &rotationv1alpha1.RotationPolicy{}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: testNamespace, Name: testName}, latest); err != nil {
+		t.Fatal(err)
+	}
+	latest.Spec.Provider.Mock.FailVerification = true
+	latest.Annotations = map[string]string{rotationv1alpha1.AnnotationRotateNow: rotateNow}
+	if err := c.Update(ctx, latest); err != nil {
+		t.Fatal(err)
+	}
+	if err := reconcileUntil(ctx, t, c, engine, policy.Namespace, policy.Name, rotationv1alpha1.PhaseDegraded, 20); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate a retry after the Secret was restored but status was not yet written.
+	stale := &rotationv1alpha1.RotationPolicy{}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: testNamespace, Name: testName}, stale); err != nil {
+		t.Fatal(err)
+	}
+	stale.Status.Phase = rotationv1alpha1.PhaseRollingBack
+	stale.Status.CurrentCredentialID = "rejected-id"
+	stale.Status.PreviousCredentialID = originalID
+	stale.Status.LastError = verificationFailed
+	if err := c.Status().Update(ctx, stale); err != nil {
+		t.Fatal(err)
+	}
+	retry := &rotationv1alpha1.RotationPolicy{}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: testNamespace, Name: testName}, retry); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engine.Reconcile(ctx, retry); err != nil {
+		t.Fatal(err)
+	}
+
+	got := &rotationv1alpha1.RotationPolicy{}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: testNamespace, Name: testName}, got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.LastError != verificationFailed {
+		t.Fatalf("lastError = %q", got.Status.LastError)
+	}
+	if got.Status.CurrentCredentialID != originalID {
+		t.Fatalf("currentCredentialID = %q, want %q", got.Status.CurrentCredentialID, originalID)
+	}
+	if got.Status.Phase != rotationv1alpha1.PhaseDegraded {
+		t.Fatalf("phase = %s", got.Status.Phase)
+	}
+}
+
+func TestEngineRecreatesMissingTargetSecret(t *testing.T) {
+	ctx := context.Background()
+	scheme := testScheme(t)
+	policy := newPolicy()
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&rotationv1alpha1.RotationPolicy{}).
+		WithObjects(policy).
+		Build()
+
+	engine := &Engine{
+		Client:    c,
+		Providers: provider.Registry{rotationv1alpha1.ProviderMock: mock.New()},
+		Clock:     &stepClock{t: time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)},
+	}
+	if err := reconcileUntil(ctx, t, c, engine, policy.Namespace, policy.Name, rotationv1alpha1.PhaseIdle, 8); err != nil {
+		t.Fatal(err)
+	}
+
+	secret := &corev1.Secret{}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: testNamespace, Name: testName}, secret); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Delete(ctx, secret); err != nil {
+		t.Fatal(err)
+	}
+
+	latest := &rotationv1alpha1.RotationPolicy{}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: testNamespace, Name: testName}, latest); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engine.Reconcile(ctx, latest); err != nil {
+		t.Fatal(err)
+	}
+	restored := &corev1.Secret{}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: testNamespace, Name: testName}, restored); err != nil {
+		t.Fatal("missing target Secret was not recreated")
+	}
+	if len(restored.Data["password"]) == 0 {
+		t.Fatal("recreated Secret is missing a credential")
+	}
+}
+
+func TestEngineUpdatesCredentialAgeGauges(t *testing.T) {
+	ctx := context.Background()
+	scheme := testScheme(t)
+	policy := newPolicy()
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&rotationv1alpha1.RotationPolicy{}).
+		WithObjects(policy).
+		Build()
+	clock := &stepClock{t: time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)}
+	engine := &Engine{
+		Client:    c,
+		Providers: provider.Registry{rotationv1alpha1.ProviderMock: mock.New()},
+		Clock:     clock,
+	}
+	if err := reconcileUntil(ctx, t, c, engine, policy.Namespace, policy.Name, rotationv1alpha1.PhaseIdle, 8); err != nil {
+		t.Fatal(err)
+	}
+	latest := &rotationv1alpha1.RotationPolicy{}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: testNamespace, Name: testName}, latest); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engine.Reconcile(ctx, latest); err != nil {
+		t.Fatal(err)
+	}
+	age := gaugeValue(t, metrics.CredentialAgeSeconds.WithLabelValues(testNamespace, testName))
+	since := gaugeValue(t, metrics.TimeSinceLastRotationSeconds.WithLabelValues(testNamespace, testName))
+	if age <= 0 || since <= 0 {
+		t.Fatalf("gauges stayed at zero: age=%v since=%v", age, since)
+	}
 }
 
 func TestEngineIssueFailureDoesNotWriteSecret(t *testing.T) {
@@ -229,6 +391,15 @@ func TestEngineIssueFailureDoesNotWriteSecret(t *testing.T) {
 	if err == nil {
 		t.Fatal("secret should not be created when issue fails")
 	}
+}
+
+func gaugeValue(t *testing.T, g interface{ Write(*dto.Metric) error }) float64 {
+	t.Helper()
+	metric := &dto.Metric{}
+	if err := g.Write(metric); err != nil {
+		t.Fatal(err)
+	}
+	return metric.GetGauge().GetValue()
 }
 
 func reconcileUntil(

@@ -1,6 +1,6 @@
 # Threat model
 
-This document describes the v1 threat model for secret-rotator. It covers the mock provider that ships today and the Vault and webhook providers that the CRD already reserves.
+This document describes the v1 threat model for secret-rotator. It covers the mock, Vault PostgreSQL, and webhook providers.
 
 ## Assets
 
@@ -8,7 +8,7 @@ This document describes the v1 threat model for secret-rotator. It covers the mo
 - Target Kubernetes Secrets
 - RotationPolicy objects and status
 - Operator ServiceAccount credentials
-- Vault tokens (future provider)
+- Vault tokens
 - Audit and event history
 
 ## Adversaries
@@ -23,7 +23,7 @@ This document describes the v1 threat model for secret-rotator. It covers the mo
 
 1. Kubernetes API server
 2. Operator process
-3. Credential provider (mock today; Vault or webhook later)
+3. Credential provider (mock, Vault PostgreSQL, or webhook)
 4. Application workload
 5. CI runners
 
@@ -37,8 +37,8 @@ Compromise of the operator ServiceAccount is equivalent to write access on every
 | In-place password overwrite causes an outage | Dual-credential Secret keys and grace period | Apps that cache credentials forever still need a reload or restart |
 | Failed rollout revokes the only working credential | Probe before revoke; rollback restores previous keys | Rollback fails if previous keys were deleted out of band |
 | Operator reads unrelated Secrets | ClusterRole is limited to Secrets, Deployments, policies, and events | ClusterRole is cluster-wide; production installs should consider namespaced Roles |
-| Stolen long-lived Vault token | Vault provider will use Kubernetes auth only | Not implemented yet; mock provider has no Vault token |
-| Webhook SSRF | URL scheme allow-list (`http`/`https`) | Webhook provider is not enabled yet |
+| Stolen long-lived Vault token | Kubernetes auth only; static Vault tokens are rejected | Compromise of the operator ServiceAccount still yields Vault login |
+| Webhook SSRF | URL scheme allow-list (`http`/`https`); redirects are not followed | A tenant who can create policies can still target in-cluster HTTP URLs |
 | Malicious RotationPolicy | Spec validation rejects invalid schedules, file URLs, and incomplete provider config | No admission webhook in v1 |
 | Supply-chain compromise in CI | Actions pinned by commit SHA; least-privilege `permissions`; govulncheck | Runner compromise remains possible |
 

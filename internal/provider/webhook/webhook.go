@@ -19,6 +19,7 @@ package webhook
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -68,6 +69,8 @@ func (p *Provider) Issue(ctx context.Context, req provider.IssueRequest) (*provi
 	if cfg.InsecureSkipVerify && os.Getenv("ALLOW_INSECURE_WEBHOOKS") != "true" {
 		return nil, fmt.Errorf("insecure webhook TLS is disabled")
 	}
+	ctx, cancel := withTimeout(ctx, cfg.Timeout.Duration)
+	defer cancel()
 
 	body, _ := json.Marshal(map[string]string{
 		"namespace":  req.Policy.Namespace,
@@ -93,6 +96,11 @@ func (p *Provider) Revoke(ctx context.Context, policy *rotationv1alpha1.Rotation
 	if cfg == nil {
 		return fmt.Errorf("webhook config is required")
 	}
+	if cfg.InsecureSkipVerify && os.Getenv("ALLOW_INSECURE_WEBHOOKS") != "true" {
+		return fmt.Errorf("insecure webhook TLS is disabled")
+	}
+	ctx, cancel := withTimeout(ctx, cfg.Timeout.Duration)
+	defer cancel()
 	body, _ := json.Marshal(map[string]string{"id": credentialID})
 	return p.post(ctx, policy, cfg.RevokeURL, body, nil)
 }
@@ -111,10 +119,7 @@ func (p *Provider) post(ctx context.Context, policy *rotationv1alpha1.RotationPo
 		httpReq.Header.Set("Authorization", "Bearer "+token)
 	}
 
-	httpClient := p.HTTPClient
-	if httpClient == nil {
-		httpClient = http.DefaultClient
-	}
+	httpClient := p.clientFor(policy)
 	resp, err := httpClient.Do(httpReq)
 	if err != nil {
 		return fmt.Errorf("webhook request failed")
@@ -134,6 +139,27 @@ func (p *Provider) post(ctx context.Context, policy *rotationv1alpha1.RotationPo
 		return fmt.Errorf("decode webhook response")
 	}
 	return nil
+}
+
+func withTimeout(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	if timeout <= 0 {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, timeout)
+}
+
+func (p *Provider) clientFor(policy *rotationv1alpha1.RotationPolicy) *http.Client {
+	httpClient := p.HTTPClient
+	if httpClient == nil {
+		httpClient = http.DefaultClient
+	}
+	cfg := policy.Spec.Provider.Webhook
+	if cfg == nil || !cfg.InsecureSkipVerify {
+		return httpClient
+	}
+	clone := *httpClient
+	clone.Transport = &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12}}
+	return &clone
 }
 
 func (p *Provider) token(ctx context.Context, policy *rotationv1alpha1.RotationPolicy) (string, error) {

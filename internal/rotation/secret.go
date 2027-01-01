@@ -44,6 +44,17 @@ func getSecret(ctx context.Context, c client.Client, policy *rotationv1alpha1.Ro
 	return secret, nil
 }
 
+func targetSecretMissing(ctx context.Context, c client.Client, policy *rotationv1alpha1.RotationPolicy) (bool, error) {
+	_, err := getSecret(ctx, c, policy)
+	if apierrors.IsNotFound(err) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return false, nil
+}
+
 func currentCredentialID(secret *corev1.Secret) string {
 	if secret == nil || secret.Annotations == nil {
 		return ""
@@ -122,6 +133,10 @@ func restorePrevious(ctx context.Context, c client.Client, policy *rotationv1alp
 	prevUser := secret.Data[policy.Spec.TargetSecret.PreviousUsernameKeyOrDefault()]
 	prevPass := secret.Data[policy.Spec.TargetSecret.PreviousPasswordKeyOrDefault()]
 	if len(prevUser) == 0 || len(prevPass) == 0 {
+		// A retry after a successful restore must not report rollback failure.
+		if policy.Status.PreviousCredentialID != "" && currentCredentialID(secret) == policy.Status.PreviousCredentialID {
+			return nil
+		}
 		return fmt.Errorf("previous credential is not available for rollback")
 	}
 	original := secret.DeepCopy()
@@ -160,13 +175,24 @@ func clearPrevious(ctx context.Context, c client.Client, policy *rotationv1alpha
 }
 
 func clearRotateNow(ctx context.Context, c client.Client, policy *rotationv1alpha1.RotationPolicy) error {
-	if policy.Annotations[rotationv1alpha1.AnnotationRotateNow] != rotationv1alpha1.AnnotationEnabled {
+	key := client.ObjectKeyFromObject(policy)
+	for range 5 {
+		latest := &rotationv1alpha1.RotationPolicy{}
+		if err := c.Get(ctx, key, latest); err != nil {
+			return fmt.Errorf("get policy to clear rotate-now: %w", err)
+		}
+		if latest.Annotations[rotationv1alpha1.AnnotationRotateNow] != rotationv1alpha1.AnnotationEnabled {
+			return nil
+		}
+		original := latest.DeepCopy()
+		delete(latest.Annotations, rotationv1alpha1.AnnotationRotateNow)
+		if err := c.Patch(ctx, latest, client.MergeFrom(original)); err != nil {
+			if apierrors.IsConflict(err) {
+				continue
+			}
+			return fmt.Errorf("clear rotate-now annotation: %w", err)
+		}
 		return nil
 	}
-	original := policy.DeepCopy()
-	delete(policy.Annotations, rotationv1alpha1.AnnotationRotateNow)
-	if err := c.Patch(ctx, policy, client.MergeFrom(original)); err != nil {
-		return fmt.Errorf("clear rotate-now annotation: %w", err)
-	}
-	return nil
+	return fmt.Errorf("clear rotate-now annotation: conflict")
 }

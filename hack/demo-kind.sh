@@ -151,10 +151,12 @@ vault write database/config/payments \
 vault write database/roles/app-a \
   db_name=payments \
   creation_statements="CREATE ROLE \"{{name}}\" WITH LOGIN PASSWORD '{{password}}' VALID UNTIL '{{expiration}}'; GRANT ALL PRIVILEGES ON DATABASE payments TO \"{{name}}\";" \
+  revocation_statements="REVOKE ALL PRIVILEGES ON DATABASE payments FROM \"{{name}}\"; DROP ROLE IF EXISTS \"{{name}}\";" \
   default_ttl=1h max_ttl=24h
 vault write database/roles/app-b \
   db_name=payments \
   creation_statements="CREATE ROLE \"{{name}}\" WITH LOGIN PASSWORD '{{password}}' VALID UNTIL '{{expiration}}'; GRANT ALL PRIVILEGES ON DATABASE payments TO \"{{name}}\";" \
+  revocation_statements="REVOKE ALL PRIVILEGES ON DATABASE payments FROM \"{{name}}\"; DROP ROLE IF EXISTS \"{{name}}\";" \
   default_ttl=1h max_ttl=24h
 vault policy write secret-rotator - <<POLICY
 path "database/creds/app-a" { capabilities = ["read"] }
