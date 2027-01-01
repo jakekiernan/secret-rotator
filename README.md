@@ -90,7 +90,7 @@ make test
 make coverage
 ```
 
-Latest local coverage from `make test`: **39.2%** of statements. The uncovered remainder is mostly generated API code, `cmd/main.go`, and e2e helpers.
+Latest local coverage from `make test`: **40.3%** of statements. The uncovered remainder is mostly generated API code, `cmd/main.go`, and e2e helpers.
 
 ## RotationPolicy
 
@@ -129,6 +129,17 @@ spec:
 Annotate a policy with `secret-rotator.io/rotate-now=true` to rotate immediately.
 
 During grace, the Secret contains both current and previous keys. Applications that read only `username`/`password` keep working.
+
+## Metrics
+
+| Metric | Type | Meaning |
+| --- | --- | --- |
+| `secret_rotator_rotations_total` | counter | Rotation attempts by result and provider |
+| `secret_rotator_failures_total` | counter | Failed rotations by provider and reason |
+| `secret_rotator_credential_age_seconds` | gauge | Age of the current credential |
+| `secret_rotator_time_since_last_rotation_seconds` | gauge | Seconds since the last successful rotation |
+
+The operator also writes JSON-lines audit events to stdout. Each event includes the rotation ID, policy, provider, action, and credential ID. It does not include secret values.
 
 ## Security defaults
 
