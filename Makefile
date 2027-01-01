@@ -113,6 +113,10 @@ lint-config: golangci-lint ## Verify golangci-lint linter configuration
 demo: ## Run the offline dual-credential rotation demo on synthetic data.
 	go run ./cmd/demo
 
+.PHONY: demo-kind
+demo-kind: ## Run the kind demo with Vault dev mode, PostgreSQL, and the operator.
+	bash hack/demo-kind.sh
+
 .PHONY: coverage
 coverage: test ## Print total test coverage.
 	go tool cover -func=cover.out | tail -n 1

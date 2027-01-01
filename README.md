@@ -2,7 +2,7 @@
 
 secret-rotator is a Kubernetes operator that rotates database and API credentials without taking the application down. It issues a new credential, keeps the previous credential valid through a grace period, verifies application health, and only then revokes the old credential. If verification fails, it restores the previous credential and marks the policy Degraded. Secret values never appear in logs, events, metrics labels, or custom resource status.
 
-This repository is a v1 implementation. The current release rotates synthetic credentials with the mock provider, including the dual-credential flow and rollback. Vault PostgreSQL, the webhook provider, Prometheus metrics, and the Helm chart land in later milestones.
+The operator currently rotates credentials with the mock provider and the Vault PostgreSQL provider. The Vault provider authenticates with the Kubernetes auth method and rejects static Vault tokens. The webhook provider, Prometheus metrics, and Helm chart land in later milestones.
 
 ## Why rotation breaks applications
 
@@ -90,7 +90,7 @@ make test
 make coverage
 ```
 
-Latest local coverage from `make test`: **37.2%** of statements. The uncovered remainder is mostly generated API code, `cmd/main.go`, and e2e helpers.
+Latest local coverage from `make test`: **39.2%** of statements. The uncovered remainder is mostly generated API code, `cmd/main.go`, and e2e helpers.
 
 ## RotationPolicy
 
@@ -147,6 +147,14 @@ make demo
 ```
 
 Kind e2e tests (`make test-e2e`) require Docker, kind, and kubectl. CI runs them on every pull request.
+
+The Vault demo needs the same tools:
+
+```bash
+make demo-kind
+```
+
+That target creates a kind cluster, starts Vault dev mode and PostgreSQL with synthetic credentials, deploys the operator, and runs a Vault-backed rotation. It does not print secret values.
 
 ## License
 
