@@ -42,6 +42,7 @@ import (
 	"github.com/jakekiernan/secret-rotator/internal/provider"
 	mockprovider "github.com/jakekiernan/secret-rotator/internal/provider/mock"
 	"github.com/jakekiernan/secret-rotator/internal/provider/vaultpg"
+	webhookprovider "github.com/jakekiernan/secret-rotator/internal/provider/webhook"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -190,6 +191,7 @@ func main() {
 	providers := provider.Registry{
 		rotationv1alpha1.ProviderMock:          mockprovider.New(),
 		rotationv1alpha1.ProviderVaultPostgres: vaultpg.New(),
+		rotationv1alpha1.ProviderWebhook:       webhookprovider.New(mgr.GetClient()),
 	}
 
 	if err := (&controller.RotationPolicyReconciler{

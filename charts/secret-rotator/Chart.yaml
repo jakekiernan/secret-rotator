@@ -1,0 +1,6 @@
+apiVersion: v2
+name: secret-rotator
+description: Kubernetes operator that rotates credentials with a dual-credential flow
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
