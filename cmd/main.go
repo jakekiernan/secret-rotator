@@ -39,6 +39,7 @@ import (
 	"github.com/jakekiernan/secret-rotator/internal/controller"
 	"github.com/jakekiernan/secret-rotator/internal/provider"
 	mockprovider "github.com/jakekiernan/secret-rotator/internal/provider/mock"
+	"github.com/jakekiernan/secret-rotator/internal/provider/vaultpg"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -185,7 +186,8 @@ func main() {
 	}
 
 	providers := provider.Registry{
-		rotationv1alpha1.ProviderMock: mockprovider.New(),
+		rotationv1alpha1.ProviderMock:          mockprovider.New(),
+		rotationv1alpha1.ProviderVaultPostgres: vaultpg.New(),
 	}
 
 	if err := (&controller.RotationPolicyReconciler{
