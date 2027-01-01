@@ -171,8 +171,41 @@ vault write auth/kubernetes/role/secret-rotator \
 EOF
 
 make -C "$ROOT" install
+bash "$ROOT/hack/ensure-webhook-certs.sh"
 make -C "$ROOT" deploy IMG="$IMG"
+bash "$ROOT/hack/ensure-webhook-certs.sh" --patch-ca
 kubectl -n secret-rotator-system rollout status deploy/secret-rotator-controller-manager --timeout=180s
+
+echo "waiting for the validating webhook"
+webhook_ready=false
+for i in $(seq 1 60); do
+  if kubectl apply --dry-run=server -f - <<'EOF' >/dev/null 2>&1
+apiVersion: rotation.secret-rotator.io/v1alpha1
+kind: RotationPolicy
+metadata:
+  name: webhook-ready
+  namespace: demo
+spec:
+  targetSecret:
+    name: webhook-ready
+  provider:
+    type: mock
+  schedule:
+    interval: 24h
+  gracePeriod: 10s
+  rollout:
+    strategy: none
+EOF
+  then
+    webhook_ready=true
+    break
+  fi
+  sleep 2
+done
+if [ "$webhook_ready" != "true" ]; then
+  echo "validating webhook did not become ready"
+  exit 1
+fi
 
 kubectl apply -f - <<EOF
 apiVersion: rotation.secret-rotator.io/v1alpha1
@@ -196,6 +229,14 @@ spec:
   gracePeriod: 10s
   rollout:
     strategy: none
+  canary:
+    type: sql
+    sql:
+      host: ${PG_HOST}
+      port: 5432
+      database: payments
+      sslMode: disable
+    timeout: 15s
   verification:
     type: secretKeys
     timeout: 30s

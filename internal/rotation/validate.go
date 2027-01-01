@@ -111,6 +111,23 @@ func ValidateSpec(spec rotationv1alpha1.RotationPolicySpec) error {
 	if spec.GracePeriod.Duration < 0 {
 		return fmt.Errorf("spec.gracePeriod must be >= 0")
 	}
+
+	switch spec.Canary.Type {
+	case "", rotationv1alpha1.CanaryNone, rotationv1alpha1.CanaryMock:
+	case rotationv1alpha1.CanarySQL:
+		if spec.Canary.SQL == nil || spec.Canary.SQL.Host == "" || spec.Canary.SQL.Database == "" {
+			return fmt.Errorf("spec.canary.sql.host and database are required")
+		}
+	case rotationv1alpha1.CanaryHTTP:
+		if spec.Canary.HTTP == nil || spec.Canary.HTTP.URL == "" {
+			return fmt.Errorf("spec.canary.http.url is required")
+		}
+		if err := validateHTTPURL(spec.Canary.HTTP.URL); err != nil {
+			return fmt.Errorf("spec.canary.http.url is invalid")
+		}
+	default:
+		return fmt.Errorf("spec.canary.type is invalid")
+	}
 	return nil
 }
 

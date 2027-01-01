@@ -56,6 +56,7 @@ type Engine struct {
 	Recorder  recorder.EventRecorder
 	Clock     Clock
 	Prober    *Prober
+	Canary    *Canary
 	Rollout   *Rollout
 	Audit     *audit.Logger
 }
@@ -79,6 +80,13 @@ func (e *Engine) prober() *Prober {
 	return &Prober{Client: e.Client}
 }
 
+func (e *Engine) canary() *Canary {
+	if e.Canary != nil {
+		return e.Canary
+	}
+	return &Canary{}
+}
+
 func (e *Engine) rollout() *Rollout {
 	if e.Rollout != nil {
 		return e.Rollout
@@ -99,6 +107,10 @@ func (e *Engine) Reconcile(ctx context.Context, policy *rotationv1alpha1.Rotatio
 	}
 
 	e.observeAges(policy, now)
+
+	if policy.Spec.DryRun {
+		return e.simulate(ctx, policy, now)
+	}
 
 	switch policy.Status.Phase {
 	case rotationv1alpha1.PhaseRollingOut:
@@ -178,6 +190,11 @@ func (e *Engine) startRotation(ctx context.Context, policy *rotationv1alpha1.Rot
 	cred, err := prov.Issue(ctx, provider.IssueRequest{Policy: policy, RotationID: rotationID})
 	if err != nil {
 		return e.failIdle(ctx, policy, fmt.Errorf("issue credential failed"))
+	}
+
+	if err := e.canary().Verify(ctx, policy, cred); err != nil {
+		_ = prov.Revoke(ctx, policy, cred.ID)
+		return e.failCanary(ctx, policy, cred.ID)
 	}
 
 	previousID, bootstrap, err := publishCredential(ctx, e.Client, policy, cred)
@@ -379,6 +396,63 @@ func (e *Engine) finishSuccess(ctx context.Context, policy *rotationv1alpha1.Rot
 		wait = max(policy.Status.NextRotationTime.Sub(now), requeueSoon)
 	}
 	return Result{RequeueAfter: wait}, nil
+}
+
+func (e *Engine) simulate(ctx context.Context, policy *rotationv1alpha1.RotationPolicy, now time.Time) (Result, error) {
+	next, err := NextRotation(policy.Spec.Schedule, now)
+	preview := fmt.Sprintf(
+		"dry-run provider=%s secret=%s/%s rollout=%s canary=%s",
+		policy.Spec.Provider.Type,
+		policy.Namespace,
+		policy.Spec.TargetSecret.Name,
+		rolloutStrategy(policy),
+		canaryType(policy),
+	)
+	if err == nil {
+		preview = fmt.Sprintf("%s nextRotation=%s", preview, next.UTC().Format(time.RFC3339))
+		nt := metav1.NewTime(next)
+		policy.Status.NextRotationTime = &nt
+	}
+	policy.Status.Phase = rotationv1alpha1.PhaseDryRun
+	policy.Status.DryRunPreview = preview
+	policy.Status.ObservedGeneration = policy.Generation
+	policy.Status.LastError = ""
+	e.setCondition(policy, rotationv1alpha1.ConditionReady, metav1.ConditionTrue, "DryRun", "simulation only; credentials were not issued")
+	e.setCondition(policy, rotationv1alpha1.ConditionRotating, metav1.ConditionFalse, "DryRun", "simulation only")
+	e.audit(policy, "dry-run", "success", "", "simulated rotation without writing credentials")
+	if err := e.patchStatus(ctx, policy); err != nil {
+		return Result{}, err
+	}
+	return Result{RequeueAfter: time.Minute}, nil
+}
+
+func rolloutStrategy(policy *rotationv1alpha1.RotationPolicy) rotationv1alpha1.RolloutStrategy {
+	if policy.Spec.Rollout.Strategy == "" {
+		return rotationv1alpha1.RolloutRollingRestart
+	}
+	return policy.Spec.Rollout.Strategy
+}
+
+func canaryType(policy *rotationv1alpha1.RotationPolicy) rotationv1alpha1.CanaryType {
+	if policy.Spec.Canary.Type == "" {
+		return rotationv1alpha1.CanaryNone
+	}
+	return policy.Spec.Canary.Type
+}
+
+func (e *Engine) failCanary(ctx context.Context, policy *rotationv1alpha1.RotationPolicy, credentialID string) (Result, error) {
+	policy.Status.LastError = "canary verification failed"
+	policy.Status.Phase = rotationv1alpha1.PhaseIdle
+	e.setCondition(policy, rotationv1alpha1.ConditionReady, metav1.ConditionFalse, "CanaryFailed", "canary verification failed")
+	e.event(policy, corev1.EventTypeWarning, "CanaryFailed", "new credential failed canary verification; target Secret was not updated")
+	metrics.RotationsTotal.WithLabelValues("failure", string(policy.Spec.Provider.Type)).Inc()
+	metrics.FailuresTotal.WithLabelValues(string(policy.Spec.Provider.Type), "canary").Inc()
+	e.audit(policy, "canary", "failure", credentialID, "canary verification failed")
+	if statusErr := e.patchStatus(ctx, policy); statusErr != nil {
+		return Result{}, statusErr
+	}
+	_ = clearRotateNow(ctx, e.Client, policy)
+	return Result{RequeueAfter: 15 * time.Second}, nil
 }
 
 func (e *Engine) failIdle(ctx context.Context, policy *rotationv1alpha1.RotationPolicy, err error) (Result, error) {

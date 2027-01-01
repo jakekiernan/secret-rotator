@@ -2,7 +2,7 @@
 
 secret-rotator is a Kubernetes operator that rotates database and API credentials without taking the application down. It issues a new credential, keeps the previous credential valid through a grace period, verifies application health, and only then revokes the old credential. If verification fails, it restores the previous credential and marks the policy Degraded. Secret values never appear in logs, events, metrics labels, or custom resource status.
 
-The operator rotates credentials with a mock provider, a Vault PostgreSQL provider, and a generic webhook provider. Vault access uses the Kubernetes auth method and rejects static Vault tokens. A Helm chart is included under `charts/secret-rotator`.
+The operator rotates credentials with a mock provider, a Vault PostgreSQL provider, and a generic webhook provider. Vault access uses the Kubernetes auth method and rejects static Vault tokens. A validating admission webhook rejects unsafe RotationPolicy specs. A Helm chart is included under `charts/secret-rotator`.
 
 ## Why rotation breaks applications
 
@@ -26,6 +26,7 @@ sequenceDiagram
   Policy->>Op: rotation due or rotate-now
   Op->>Prov: Issue new credential
   Prov-->>Op: credential ID + values
+  Op->>Prov: canary the new credential
   Op->>Sec: write current=new, previous=old
   Op->>App: rolling restart or hot-reload annotation
   Op->>Probe: verify health
@@ -94,7 +95,7 @@ make test
 make coverage
 ```
 
-Latest local coverage from `make test`: **41.6%** of statements. The uncovered remainder is mostly generated API code, `cmd/main.go`, and e2e helpers.
+Latest local coverage from `make test`: **47.8%** of statements. The uncovered remainder is mostly generated API code, `cmd/main.go`, and e2e helpers.
 
 ## RotationPolicy
 
@@ -128,9 +129,21 @@ spec:
 | `spec.gracePeriod` | How long the previous credential stays valid after a successful probe. |
 | `spec.rollout.strategy` | `rollingRestart`, `hotReload`, or `none`. Restart and hot-reload require `workloadRef`. |
 | `spec.verification` | `secretKeys`, `http`, `mock`, or `none`. |
-| `status` | Phase, credential IDs, timestamps, conditions. No secret values. |
+| `spec.canary` | Optional pre-publish check: `sql` (connect and ping), `http`, `mock`, or `none`. |
+| `spec.dryRun` | When true, the controller writes a status preview and does not issue credentials or update the Secret. |
+| `status` | Phase, credential IDs, timestamps, conditions, dry-run preview. No secret values. |
 
 Annotate a policy with `secret-rotator.io/rotate-now=true` to rotate immediately.
+
+The validating webhook rejects a policy when:
+- `spec.schedule.cron` is invalid or fires more often than `--min-cron-interval` (default 5m)
+- `spec.gracePeriod` is shorter than `--min-grace-period` or the referenced workload `terminationGracePeriodSeconds`
+- `spec.targetSecret.namespace` is set to a namespace other than the policy namespace
+- the policy namespace is outside `--allowed-namespaces` when that flag is set
+
+`kubectl apply --dry-run=server` runs the same admission checks without persisting the object.
+
+If the canary fails, the operator revokes the unused credential and leaves the target Secret unchanged.
 
 During grace, the Secret contains both current and previous keys. Applications that read only `username`/`password` keep working.
 
@@ -149,7 +162,9 @@ The operator also writes JSON-lines audit events to stdout. Each event includes 
 
 - The operator ClusterRole can manage RotationPolicies, Secrets, Deployments, and Events. It cannot delete Secrets.
 - Logs and status store credential IDs, not passwords.
+- The validating webhook enforces namespace isolation and rejects aggressive cron schedules.
 - The mock provider is for tests and demos. Do not use it for production credentials.
+- The Helm chart generates webhook serving certificates and installs a `ValidatingWebhookConfiguration`.
 
 See [SECURITY.md](SECURITY.md) and [docs/threat-model.md](docs/threat-model.md).
 

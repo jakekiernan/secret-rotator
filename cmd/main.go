@@ -19,7 +19,12 @@ package main
 import (
 	"crypto/tls"
 	"flag"
+	"fmt"
+	"net"
+	"net/http"
 	"os"
+	"strings"
+	"time"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
 	// to ensure that exec-entrypoint and run can make use of them.
@@ -43,6 +48,7 @@ import (
 	mockprovider "github.com/jakekiernan/secret-rotator/internal/provider/mock"
 	"github.com/jakekiernan/secret-rotator/internal/provider/vaultpg"
 	webhookprovider "github.com/jakekiernan/secret-rotator/internal/provider/webhook"
+	webhookv1alpha1 "github.com/jakekiernan/secret-rotator/internal/webhook/v1alpha1"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -68,6 +74,9 @@ func main() {
 	var probeAddr string
 	var secureMetrics bool
 	var enableHTTP2 bool
+	var minGracePeriod time.Duration
+	var minCronInterval time.Duration
+	var allowedNamespaces string
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
@@ -88,6 +97,12 @@ func main() {
 	flag.StringVar(&metricsCertKey, "metrics-cert-key", "tls.key", "The name of the metrics server key file.")
 	flag.BoolVar(&enableHTTP2, "enable-http2", false,
 		"If set, HTTP/2 will be enabled for the metrics and webhook servers")
+	flag.DurationVar(&minGracePeriod, "min-grace-period", 0,
+		"Minimum spec.gracePeriod accepted by the validating webhook.")
+	flag.DurationVar(&minCronInterval, "min-cron-interval", 5*time.Minute,
+		"Minimum interval between cron firings accepted by the validating webhook.")
+	flag.StringVar(&allowedNamespaces, "allowed-namespaces", "",
+		"Comma-separated namespaces allowed to host RotationPolicy objects. Empty allows all.")
 	opts := zap.Options{
 		Development: false,
 	}
@@ -205,13 +220,34 @@ func main() {
 		setupLog.Error(err, "Failed to create controller", "controller", "rotationpolicy")
 		os.Exit(1)
 	}
+	// nolint:goconst
+	if os.Getenv("ENABLE_WEBHOOKS") != "false" {
+		if err := webhookv1alpha1.SetupRotationPolicyWebhookWithManager(mgr, webhookv1alpha1.Options{
+			MinGracePeriod:    minGracePeriod,
+			MinCronInterval:   minCronInterval,
+			AllowedNamespaces: splitCSV(allowedNamespaces),
+		}); err != nil {
+			setupLog.Error(err, "Failed to create webhook", "webhook", "RotationPolicy")
+			os.Exit(1)
+		}
+	}
 	// +kubebuilder:scaffold:builder
 
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
 		setupLog.Error(err, "Failed to set up health check")
 		os.Exit(1)
 	}
-	if err := mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
+	readyz := healthz.Ping
+	if os.Getenv("ENABLE_WEBHOOKS") != "false" && webhookPort > 0 {
+		readyz = func(_ *http.Request) error {
+			conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", webhookPort), time.Second)
+			if err != nil {
+				return err
+			}
+			return conn.Close()
+		}
+	}
+	if err := mgr.AddReadyzCheck("readyz", readyz); err != nil {
 		setupLog.Error(err, "Failed to set up ready check")
 		os.Exit(1)
 	}
@@ -221,4 +257,19 @@ func main() {
 		setupLog.Error(err, "Failed to run manager")
 		os.Exit(1)
 	}
+}
+
+func splitCSV(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
 }

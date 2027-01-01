@@ -36,10 +36,11 @@ Compromise of the operator ServiceAccount is equivalent to write access on every
 | Credential values leak through logs or status | Status stores IDs only; demo and e2e assert secrets are absent from status and logs | A future debug log could regress; tests must stay in CI |
 | In-place password overwrite causes an outage | Dual-credential Secret keys and grace period | Apps that cache credentials forever still need a reload or restart |
 | Failed rollout revokes the only working credential | Probe before revoke; rollback restores previous keys | Rollback fails if previous keys were deleted out of band |
+| Newly issued credential cannot authenticate | SQL or HTTP canary runs before the target Secret is updated | Canary is skipped when `spec.canary` is unset |
 | Operator reads unrelated Secrets | ClusterRole is limited to Secrets, Deployments, policies, and events | ClusterRole is cluster-wide; production installs should consider namespaced Roles |
 | Stolen long-lived Vault token | Kubernetes auth only; static Vault tokens are rejected | Compromise of the operator ServiceAccount still yields Vault login |
 | Webhook SSRF | URL scheme allow-list (`http`/`https`); redirects are not followed | A tenant who can create policies can still target in-cluster HTTP URLs |
-| Malicious RotationPolicy | Spec validation rejects invalid schedules, file URLs, and incomplete provider config | No admission webhook in v1 |
+| Malicious RotationPolicy | Validating webhook rejects invalid or aggressive cron, short grace periods, and cross-namespace Secret targets | A cluster admin can disable the webhook |
 | Supply-chain compromise in CI | Actions pinned by commit SHA; least-privilege `permissions`; govulncheck | Runner compromise remains possible |
 
 ## What this operator does not claim

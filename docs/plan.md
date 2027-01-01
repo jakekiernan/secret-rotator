@@ -17,6 +17,8 @@ This document is the v1 design record. Implementation follows the milestones at 
 - Rollback: if verification fails, restore the previous credential, revoke the unused new credential, and mark the policy `Degraded` with a status condition and Kubernetes event.
 - Observability: Prometheus metrics, Kubernetes events, structured JSON-lines audit log. No secret values in logs, events, metrics labels, or status.
 - Security: least-privilege RBAC; Vault auth via Kubernetes auth (no static Vault tokens); synthetic data only.
+- Admission: validating webhook for cron, grace period, and namespace isolation; dry-run simulation.
+- Canary: SQL ping or HTTP check of a newly issued credential before the target Secret changes.
 
 ### Out of scope (v1)
 

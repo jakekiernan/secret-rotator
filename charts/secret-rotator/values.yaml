@@ -9,6 +9,12 @@ serviceAccount:
   create: true
   name: secret-rotator
 
+webhook:
+  enabled: true
+  minGracePeriod: "0s"
+  minCronInterval: "5m"
+  allowedNamespaces: ""
+
 resources:
   requests:
     cpu: 10m
