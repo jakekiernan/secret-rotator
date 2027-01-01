@@ -1,0 +1,22 @@
+apiVersion: rotation.secret-rotator.io/v1alpha1
+kind: RotationPolicy
+metadata:
+  labels:
+    app.kubernetes.io/name: secret-rotator
+    app.kubernetes.io/managed-by: kustomize
+  name: rotationpolicy-sample
+spec:
+  targetSecret:
+    name: payments-db
+  provider:
+    type: mock
+    mock:
+      usernamePrefix: payments
+  schedule:
+    interval: 24h
+  gracePeriod: 5m
+  rollout:
+    strategy: none
+  verification:
+    type: mock
+    timeout: 30s
