@@ -19,6 +19,9 @@ package main
 import (
 	"crypto/tls"
 	"flag"
+	"fmt"
+	"net"
+	"net/http"
 	"os"
 	"strings"
 	"time"
@@ -234,7 +237,17 @@ func main() {
 		setupLog.Error(err, "Failed to set up health check")
 		os.Exit(1)
 	}
-	if err := mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
+	readyz := healthz.Ping
+	if os.Getenv("ENABLE_WEBHOOKS") != "false" && webhookPort > 0 {
+		readyz = func(_ *http.Request) error {
+			conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", webhookPort), time.Second)
+			if err != nil {
+				return err
+			}
+			return conn.Close()
+		}
+	}
+	if err := mgr.AddReadyzCheck("readyz", readyz); err != nil {
 		setupLog.Error(err, "Failed to set up ready check")
 		os.Exit(1)
 	}
