@@ -19,6 +19,7 @@ This document is the v1 design record. Implementation follows the milestones at 
 - Security: least-privilege RBAC; Vault auth via Kubernetes auth (no static Vault tokens); synthetic data only.
 - Admission: validating webhook for cron, grace period, and namespace isolation; dry-run simulation.
 - Canary: SQL ping or HTTP check of a newly issued credential before the target Secret changes.
+- Reload: opt-in Deployment or StatefulSet rolling reload for restart-only consumers, gated on readiness and PodDisruptionBudget before the previous credential is revoked.
 
 ### Out of scope (v1)
 
@@ -90,7 +91,7 @@ Idle → Issuing → Publishing → RollingOut → Verifying → GracePeriod →
 
 - **Issuing**: provider creates a new credential. The previous credential stays valid.
 - **Publishing**: Secret is updated so current keys hold the new credential and previous keys hold the old one.
-- **RollingOut**: either patch the target Deployment (rolling restart) or set a hot-reload annotation. `none` skips this step for apps that watch the Secret.
+- **RollingOut**: either patch the target Deployment (rolling restart) or set a hot-reload annotation. `none` skips this step for apps that watch the Secret. A workload annotated `secret-rotator.io/reload=true` is patched and must reach readiness, subject to PodDisruptionBudget, before verification and revoke.
 - **Verifying**: run the configured probe until success or timeout.
 - **GracePeriod**: wait `spec.gracePeriod` so in-flight requests and unreloaded replicas can finish with the old credential.
 - **Revoking**: provider revokes the previous credential; previous Secret keys are cleared.

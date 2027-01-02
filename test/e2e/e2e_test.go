@@ -19,8 +19,11 @@ limitations under the License.
 package e2e
 
 import (
+	"fmt"
+	"net/http"
 	"os/exec"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -248,5 +251,193 @@ spec:
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(current).To(Equal(before))
 		}, 2*time.Minute, 2*time.Second).Should(Succeed())
+	})
+
+	It("reloads a restart-only workload with zero failed requests", func() {
+		policy := `
+apiVersion: rotation.secret-rotator.io/v1alpha1
+kind: RotationPolicy
+metadata:
+  name: reload-db
+  namespace: rotation-demo
+spec:
+  targetSecret:
+    name: reload-db
+  provider:
+    type: mock
+    mock:
+      usernamePrefix: reload
+  schedule:
+    interval: 24h
+  gracePeriod: 2s
+  rollout:
+    strategy: none
+  canary:
+    type: mock
+  verification:
+    type: mock
+    timeout: 10s
+`
+		cmd := exec.Command("kubectl", "apply", "-f", "-")
+		cmd.Stdin = strings.NewReader(policy)
+		_, err := utils.Run(cmd)
+		Expect(err).NotTo(HaveOccurred())
+
+		Eventually(func(g Gomega) {
+			out, err := utils.Run(exec.Command("kubectl", "get", "secret", "reload-db",
+				"-n", appNamespace, "-o", "jsonpath={.data.password}"))
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(out).NotTo(BeEmpty())
+		}, 2*time.Minute, 2*time.Second).Should(Succeed())
+
+		first, err := utils.Run(exec.Command("kubectl", "get", "secret", "reload-db",
+			"-n", appNamespace, "-o", "jsonpath={.data.password}"))
+		Expect(err).NotTo(HaveOccurred())
+
+		workload := fmt.Sprintf(`
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: reload-app
+  namespace: rotation-demo
+  annotations:
+    secret-rotator.io/reload: "true"
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: reload-app
+  strategy:
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app: reload-app
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: app
+          image: %s
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8080
+          env:
+            - name: PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: reload-db
+                  key: password
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            periodSeconds: 1
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: reload-app
+  namespace: rotation-demo
+spec:
+  selector:
+    app: reload-app
+  ports:
+    - port: 8080
+      targetPort: 8080
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: reload-app
+  namespace: rotation-demo
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: reload-app
+`, reloadAppImage)
+		cmd = exec.Command("kubectl", "apply", "-f", "-")
+		cmd.Stdin = strings.NewReader(workload)
+		_, err = utils.Run(cmd)
+		Expect(err).NotTo(HaveOccurred())
+
+		_, err = utils.Run(exec.Command("kubectl", "rollout", "status", "deployment/reload-app",
+			"-n", appNamespace, "--timeout=3m"))
+		Expect(err).NotTo(HaveOccurred())
+
+		_, err = utils.Run(exec.Command("kubectl", "patch", "rotationpolicy", "reload-db",
+			"-n", appNamespace, "--type=merge", "-p",
+			`{"spec":{"rollout":{"strategy":"none","workloadRef":{"kind":"Deployment","name":"reload-app"},"timeout":"2m"}}}`))
+		Expect(err).NotTo(HaveOccurred())
+
+		fwd := exec.Command("kubectl", "port-forward", "-n", appNamespace, "svc/reload-app", "18080:8080")
+		Expect(fwd.Start()).To(Succeed())
+		defer func() { _ = fwd.Process.Kill() }()
+
+		Eventually(func() error {
+			resp, err := http.Get("http://127.0.0.1:18080/healthz")
+			if err != nil {
+				return err
+			}
+			defer func() { _ = resp.Body.Close() }()
+			if resp.StatusCode != http.StatusOK {
+				return fmt.Errorf("status %d", resp.StatusCode)
+			}
+			return nil
+		}, 30*time.Second, 200*time.Millisecond).Should(Succeed())
+
+		var failed atomic.Int32
+		stop := make(chan struct{})
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			ticker := time.NewTicker(100 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stop:
+					return
+				case <-ticker.C:
+					resp, err := http.Get("http://127.0.0.1:18080/healthz")
+					if err != nil {
+						failed.Add(1)
+						continue
+					}
+					if resp.StatusCode != http.StatusOK {
+						failed.Add(1)
+					}
+					_ = resp.Body.Close()
+				}
+			}
+		}()
+
+		_, err = utils.Run(exec.Command("kubectl", "annotate", "rotationpolicy", "reload-db",
+			"-n", appNamespace, "secret-rotator.io/rotate-now=true", "--overwrite"))
+		Expect(err).NotTo(HaveOccurred())
+
+		Eventually(func(g Gomega) {
+			phase, err := utils.Run(exec.Command("kubectl", "get", "rotationpolicy", "reload-db",
+				"-n", appNamespace, "-o", "jsonpath={.status.phase}"))
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(phase).To(Equal("Idle"))
+			current, err := utils.Run(exec.Command("kubectl", "get", "secret", "reload-db",
+				"-n", appNamespace, "-o", "jsonpath={.data.password}"))
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(current).NotTo(Equal(first))
+			stamp, err := utils.Run(exec.Command("kubectl", "get", "deployment", "reload-app",
+				"-n", appNamespace, "-o", "jsonpath={.spec.template.metadata.annotations.secret-rotator\\.io/restarted-at}"))
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(stamp).NotTo(BeEmpty())
+		}, 3*time.Minute, 2*time.Second).Should(Succeed())
+
+		close(stop)
+		<-done
+		Expect(failed.Load()).To(Equal(int32(0)))
+
+		_, err = utils.Run(exec.Command("kubectl", "rollout", "status", "deployment/reload-app",
+			"-n", appNamespace, "--timeout=2m"))
+		Expect(err).NotTo(HaveOccurred())
 	})
 })

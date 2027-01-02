@@ -90,6 +90,15 @@ func ValidateSpec(spec rotationv1alpha1.RotationPolicySpec) error {
 	default:
 		return fmt.Errorf("spec.rollout.strategy is invalid")
 	}
+	if spec.Rollout.WorkloadRef != nil {
+		kind := spec.Rollout.WorkloadRef.Kind
+		if kind != "" && kind != rotationv1alpha1.WorkloadDeployment && kind != rotationv1alpha1.WorkloadStatefulSet {
+			return fmt.Errorf("spec.rollout.workloadRef.kind is invalid")
+		}
+	}
+	if spec.Rollout.Timeout.Duration < 0 {
+		return fmt.Errorf("spec.rollout.timeout must be >= 0")
+	}
 
 	probe := spec.Verification.Type
 	if probe == "" {

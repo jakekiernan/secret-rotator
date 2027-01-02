@@ -126,6 +126,16 @@ func TestValidateSpec(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name: "rejects invalid workload kind",
+			mutate: func(s *rotationv1alpha1.RotationPolicySpec) {
+				s.Rollout = rotationv1alpha1.RolloutSpec{
+					Strategy:    rotationv1alpha1.RolloutNone,
+					WorkloadRef: &rotationv1alpha1.WorkloadRef{Kind: "DaemonSet", Name: "reload-target"},
+				}
+			},
+			wantErr: true,
+		},
+		{
 			name: "rejects http canary file url",
 			mutate: func(s *rotationv1alpha1.RotationPolicySpec) {
 				s.Canary = rotationv1alpha1.CanarySpec{

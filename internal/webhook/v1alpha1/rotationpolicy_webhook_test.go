@@ -26,6 +26,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	rotationv1alpha1 "github.com/jakekiernan/secret-rotator/api/v1alpha1"
@@ -119,6 +120,29 @@ func TestValidateRejectsGraceShorterThanWorkload(t *testing.T) {
 	}
 }
 
+func TestValidateRejectsGraceShorterThanStatefulSet(t *testing.T) {
+	t.Parallel()
+	grace := int64(45)
+	sts := &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{Name: workloadName, Namespace: testNamespace},
+		Spec: appsv1.StatefulSetSpec{
+			Template: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{TerminationGracePeriodSeconds: &grace},
+			},
+		},
+	}
+	policy := safePolicy()
+	policy.Spec.GracePeriod = metav1.Duration{Duration: 10 * time.Second}
+	policy.Spec.Rollout = rotationv1alpha1.RolloutSpec{
+		Strategy:    rotationv1alpha1.RolloutNone,
+		WorkloadRef: &rotationv1alpha1.WorkloadRef{Kind: rotationv1alpha1.WorkloadStatefulSet, Name: workloadName},
+	}
+	v := testValidator(t, sts)
+	if _, err := v.ValidateCreate(context.Background(), policy); err == nil {
+		t.Fatal("expected grace shorter than StatefulSet termination to be rejected")
+	}
+}
+
 func TestValidateAcceptsGraceMatchingWorkload(t *testing.T) {
 	t.Parallel()
 	grace := int64(30)
@@ -184,7 +208,7 @@ func safePolicy() *rotationv1alpha1.RotationPolicy {
 	}
 }
 
-func testValidator(t *testing.T, deploy *appsv1.Deployment) *RotationPolicyValidator {
+func testValidator(t *testing.T, objs ...client.Object) *RotationPolicyValidator {
 	t.Helper()
 	scheme := runtime.NewScheme()
 	if err := clientgoscheme.AddToScheme(scheme); err != nil {
@@ -194,8 +218,10 @@ func testValidator(t *testing.T, deploy *appsv1.Deployment) *RotationPolicyValid
 		t.Fatal(err)
 	}
 	builder := fake.NewClientBuilder().WithScheme(scheme)
-	if deploy != nil {
-		builder = builder.WithObjects(deploy)
+	for _, obj := range objs {
+		if obj != nil {
+			builder = builder.WithObjects(obj)
+		}
 	}
 	return &RotationPolicyValidator{
 		Client:          builder.Build(),

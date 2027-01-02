@@ -201,21 +201,44 @@ func (v *RotationPolicyValidator) workloadGrace(ctx context.Context, policy *rot
 	if v.Client == nil {
 		return 0, nil
 	}
-	deploy := &appsv1.Deployment{}
 	key := types.NamespacedName{Namespace: policy.Namespace, Name: policy.Spec.Rollout.WorkloadRef.Name}
-	if err := v.Client.Get(ctx, key, deploy); err != nil {
-		if apierrors.IsNotFound(err) {
-			return 0, apierrors.NewInvalid(
-				schema.GroupKind{Group: rotationv1alpha1.SchemeGroupVersion.Group, Kind: "RotationPolicy"},
-				policy.Name,
-				field.ErrorList{field.Invalid(field.NewPath("spec", "rollout", "workloadRef", "name"), key.Name, "workload Deployment was not found")},
-			)
+	kind := policy.Spec.Rollout.WorkloadRef.Kind
+	if kind == "" {
+		kind = rotationv1alpha1.WorkloadDeployment
+	}
+
+	var grace *int64
+	switch kind {
+	case rotationv1alpha1.WorkloadStatefulSet:
+		sts := &appsv1.StatefulSet{}
+		if err := v.Client.Get(ctx, key, sts); err != nil {
+			if apierrors.IsNotFound(err) {
+				return 0, workloadNotFound(policy, key.Name)
+			}
+			return 0, err
 		}
-		return 0, err
+		grace = sts.Spec.Template.Spec.TerminationGracePeriodSeconds
+	default:
+		deploy := &appsv1.Deployment{}
+		if err := v.Client.Get(ctx, key, deploy); err != nil {
+			if apierrors.IsNotFound(err) {
+				return 0, workloadNotFound(policy, key.Name)
+			}
+			return 0, err
+		}
+		grace = deploy.Spec.Template.Spec.TerminationGracePeriodSeconds
 	}
 	seconds := defaultPodGrace
-	if deploy.Spec.Template.Spec.TerminationGracePeriodSeconds != nil {
-		seconds = time.Duration(*deploy.Spec.Template.Spec.TerminationGracePeriodSeconds) * time.Second
+	if grace != nil {
+		seconds = time.Duration(*grace) * time.Second
 	}
 	return seconds, nil
+}
+
+func workloadNotFound(policy *rotationv1alpha1.RotationPolicy, name string) error {
+	return apierrors.NewInvalid(
+		schema.GroupKind{Group: rotationv1alpha1.SchemeGroupVersion.Group, Kind: "RotationPolicy"},
+		policy.Name,
+		field.ErrorList{field.Invalid(field.NewPath("spec", "rollout", "workloadRef", "name"), name, "workload was not found")},
+	)
 }

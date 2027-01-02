@@ -215,6 +215,20 @@ func (e *Engine) startRotation(ctx context.Context, policy *rotationv1alpha1.Rot
 		return e.finishSuccess(ctx, policy, now, "bootstrapped initial credential")
 	}
 
+	wantsReload, err := e.rollout().WantsReload(ctx, policy)
+	if err != nil {
+		policy.Status.Phase = rotationv1alpha1.PhaseRollingBack
+		policy.Status.LastError = "reload failed"
+		e.event(policy, corev1.EventTypeWarning, "ReloadFailed", "reload target is not readable; restoring previous credential")
+		if statusErr := e.patchStatus(ctx, policy); statusErr != nil {
+			return Result{}, statusErr
+		}
+		return Result{RequeueAfter: requeueSoon}, nil
+	}
+	if wantsReload {
+		return e.beginReload(ctx, policy, now)
+	}
+
 	if err := e.rollout().Apply(ctx, policy, now); err != nil {
 		policy.Status.Phase = rotationv1alpha1.PhaseRollingBack
 		policy.Status.LastError = "rollout failed"
@@ -235,7 +249,20 @@ func (e *Engine) startRotation(ctx context.Context, policy *rotationv1alpha1.Rot
 	return Result{RequeueAfter: requeueSoon}, nil
 }
 
+func (e *Engine) beginReload(ctx context.Context, policy *rotationv1alpha1.RotationPolicy, now time.Time) (Result, error) {
+	started := metav1.NewTime(now)
+	policy.Status.ReloadStartedAt = &started
+	policy.Status.Phase = rotationv1alpha1.PhaseRollingOut
+	e.setCondition(policy, rotationv1alpha1.ConditionReady, metav1.ConditionFalse, "Reloading", "rotation in progress")
+	e.setCondition(policy, rotationv1alpha1.ConditionDegraded, metav1.ConditionFalse, "Reloading", "rotation in progress")
+	e.setCondition(policy, rotationv1alpha1.ConditionReloaded, metav1.ConditionFalse, "Reloading", "waiting for workload reload")
+	return e.stepReload(ctx, policy, now)
+}
+
 func (e *Engine) stepRollingOut(ctx context.Context, policy *rotationv1alpha1.RotationPolicy, now time.Time) (Result, error) {
+	if policy.Status.ReloadStartedAt != nil {
+		return e.stepReload(ctx, policy, now)
+	}
 	ready, err := e.rollout().Ready(ctx, policy)
 	if err != nil {
 		policy.Status.Phase = rotationv1alpha1.PhaseRollingBack
@@ -253,6 +280,95 @@ func (e *Engine) stepRollingOut(ctx context.Context, policy *rotationv1alpha1.Ro
 		return Result{}, err
 	}
 	return Result{RequeueAfter: requeueSoon}, nil
+}
+
+func (e *Engine) stepReload(ctx context.Context, policy *rotationv1alpha1.RotationPolicy, now time.Time) (Result, error) {
+	failed, err := e.rollout().ReloadFailed(ctx, policy)
+	if err != nil {
+		return e.failReload(ctx, policy, "reload status check failed")
+	}
+	if failed {
+		return e.failReload(ctx, policy, "reload failed")
+	}
+	if policy.Status.ReloadStartedAt != nil && now.Sub(policy.Status.ReloadStartedAt.Time) >= ReloadTimeout(policy) {
+		return e.failReload(ctx, policy, "reload failed")
+	}
+
+	blocked, pdbName, err := e.rollout().PDBBlocked(ctx, policy)
+	if err != nil {
+		return e.failReload(ctx, policy, "reload failed")
+	}
+
+	triggered, err := e.rollout().ReloadTriggered(ctx, policy)
+	if err != nil {
+		return e.failReload(ctx, policy, "reload failed")
+	}
+	if !triggered {
+		if blocked {
+			e.eventOnce(policy, "WaitingForPDB", corev1.EventTypeNormal, "ReloadWaitingForPDB", "waiting for PodDisruptionBudget before reload")
+			e.setReloadWait(policy, "WaitingForPDB", "waiting for PodDisruptionBudget "+pdbName)
+			if statusErr := e.patchStatus(ctx, policy); statusErr != nil {
+				return Result{}, statusErr
+			}
+			return Result{RequeueAfter: requeueSoon}, nil
+		}
+		if err := e.rollout().ApplyReload(ctx, policy, now); err != nil {
+			return e.failReload(ctx, policy, "reload failed")
+		}
+		e.event(policy, corev1.EventTypeNormal, "ReloadStarted", "patched workload pod template to reload credentials")
+		e.setReloadWait(policy, "Reloading", "waiting for workload readiness")
+		if statusErr := e.patchStatus(ctx, policy); statusErr != nil {
+			return Result{}, statusErr
+		}
+		return Result{RequeueAfter: requeueSoon}, nil
+	}
+
+	ready, err := e.rollout().ReloadReady(ctx, policy)
+	if err != nil {
+		return e.failReload(ctx, policy, "reload status check failed")
+	}
+	if !ready {
+		reason := "WaitingForReady"
+		msg := "waiting for workload readiness before revoking the previous credential"
+		if blocked {
+			reason = "WaitingForPDB"
+			msg = "waiting for PodDisruptionBudget " + pdbName
+		}
+		e.setReloadWait(policy, reason, msg)
+		if statusErr := e.patchStatus(ctx, policy); statusErr != nil {
+			return Result{}, statusErr
+		}
+		return Result{RequeueAfter: requeueSoon}, nil
+	}
+
+	started := metav1.NewTime(now)
+	policy.Status.Phase = rotationv1alpha1.PhaseVerifying
+	policy.Status.VerificationStartedAt = &started
+	e.setCondition(policy, rotationv1alpha1.ConditionReloaded, metav1.ConditionTrue, "ReloadReady", "workload reload reached readiness")
+	e.setCondition(policy, rotationv1alpha1.ConditionRotating, metav1.ConditionTrue, "Verifying", "running verification probe")
+	e.event(policy, corev1.EventTypeNormal, "ReloadReady", "workload reload reached readiness")
+	if err := e.patchStatus(ctx, policy); err != nil {
+		return Result{}, err
+	}
+	return Result{RequeueAfter: requeueSoon}, nil
+}
+
+func (e *Engine) failReload(ctx context.Context, policy *rotationv1alpha1.RotationPolicy, msg string) (Result, error) {
+	policy.Status.Phase = rotationv1alpha1.PhaseRollingBack
+	policy.Status.LastError = msg
+	e.setCondition(policy, rotationv1alpha1.ConditionReloaded, metav1.ConditionFalse, "ReloadFailed", msg)
+	e.event(policy, corev1.EventTypeWarning, "ReloadFailed", "workload reload failed; restoring previous credential")
+	if statusErr := e.patchStatus(ctx, policy); statusErr != nil {
+		return Result{}, statusErr
+	}
+	return Result{RequeueAfter: requeueSoon}, nil
+}
+
+func (e *Engine) setReloadWait(policy *rotationv1alpha1.RotationPolicy, reason, message string) {
+	policy.Status.Phase = rotationv1alpha1.PhaseRollingOut
+	e.setCondition(policy, rotationv1alpha1.ConditionRotating, metav1.ConditionTrue, reason, message)
+	e.setCondition(policy, rotationv1alpha1.ConditionReady, metav1.ConditionFalse, reason, message)
+	e.setCondition(policy, rotationv1alpha1.ConditionReloaded, metav1.ConditionFalse, reason, message)
 }
 
 func (e *Engine) stepVerifying(ctx context.Context, policy *rotationv1alpha1.RotationPolicy, now time.Time) (Result, error) {
@@ -345,6 +461,8 @@ func (e *Engine) stepRollback(ctx context.Context, policy *rotationv1alpha1.Rota
 	policy.Status.PreviousCredentialID = ""
 	policy.Status.GraceDeadline = nil
 	policy.Status.VerificationStartedAt = nil
+	reload := policy.Status.ReloadStartedAt != nil
+	policy.Status.ReloadStartedAt = nil
 	policy.Status.Phase = rotationv1alpha1.PhaseDegraded
 	if policy.Status.LastError == "" {
 		policy.Status.LastError = "verification failed"
@@ -354,9 +472,17 @@ func (e *Engine) stepRollback(ctx context.Context, policy *rotationv1alpha1.Rota
 	e.setCondition(policy, rotationv1alpha1.ConditionRotating, metav1.ConditionFalse, "RolledBack", "rotation aborted")
 	e.event(policy, corev1.EventTypeWarning, "RolledBack", "restored the previous credential after a failed rotation")
 	metrics.RotationsTotal.WithLabelValues("rollback", string(policy.Spec.Provider.Type)).Inc()
-	metrics.FailuresTotal.WithLabelValues(string(policy.Spec.Provider.Type), "verification").Inc()
+	reason := "verification"
+	if policy.Status.LastError == "reload failed" || policy.Status.LastError == "reload status check failed" {
+		reason = "reload"
+	}
+	metrics.FailuresTotal.WithLabelValues(string(policy.Spec.Provider.Type), reason).Inc()
 	e.audit(policy, "rollback", "success", policy.Status.CurrentCredentialID, "restored previous credential")
-	_ = e.rollout().Apply(ctx, policy, now)
+	if reload {
+		_ = e.rollout().ApplyReload(ctx, policy, now)
+	} else {
+		_ = e.rollout().Apply(ctx, policy, now)
+	}
 	if err := e.patchStatus(ctx, policy); err != nil {
 		return Result{}, err
 	}
@@ -370,6 +496,7 @@ func (e *Engine) finishSuccess(ctx context.Context, policy *rotationv1alpha1.Rot
 	policy.Status.PreviousCredentialID = ""
 	policy.Status.GraceDeadline = nil
 	policy.Status.VerificationStartedAt = nil
+	policy.Status.ReloadStartedAt = nil
 	policy.Status.LastError = ""
 	policy.Status.Phase = rotationv1alpha1.PhaseIdle
 	next, err := NextRotation(policy.Spec.Schedule, now)
@@ -533,4 +660,13 @@ func (e *Engine) event(policy *rotationv1alpha1.RotationPolicy, eventType, reaso
 		return
 	}
 	e.Recorder.Eventf(policy, nil, eventType, reason, reason, message)
+}
+
+func (e *Engine) eventOnce(policy *rotationv1alpha1.RotationPolicy, waitReason, eventType, reason, message string) {
+	for _, cond := range policy.Status.Conditions {
+		if cond.Type == rotationv1alpha1.ConditionRotating && cond.Reason == waitReason {
+			return
+		}
+	}
+	e.event(policy, eventType, reason, message)
 }

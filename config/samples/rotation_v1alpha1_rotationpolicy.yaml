@@ -17,6 +17,7 @@ spec:
   gracePeriod: 5m
   rollout:
     strategy: none
+    timeout: 5m
   verification:
     type: mock
     timeout: 30s

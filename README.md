@@ -28,7 +28,7 @@ sequenceDiagram
   Prov-->>Op: credential ID + values
   Op->>Prov: canary the new credential
   Op->>Sec: write current=new, previous=old
-  Op->>App: rolling restart or hot-reload annotation
+  Op->>App: rolling restart, annotated reload, or hot-reload annotation
   Op->>Probe: verify health
   alt probe succeeds
     Op->>Op: wait grace period
@@ -95,7 +95,7 @@ make test
 make coverage
 ```
 
-Latest local coverage from `make test`: **47.8%** of statements. The uncovered remainder is mostly generated API code, `cmd/main.go`, and e2e helpers.
+Latest local coverage from `make test`: **51.1%** of statements. The uncovered remainder is mostly generated API code, `cmd/main.go`, and e2e helpers.
 
 ## RotationPolicy
 
@@ -128,6 +128,8 @@ spec:
 | `spec.schedule` | Exactly one of `interval` or `cron` (UTC, five fields). |
 | `spec.gracePeriod` | How long the previous credential stays valid after a successful probe. |
 | `spec.rollout.strategy` | `rollingRestart`, `hotReload`, or `none`. Restart and hot-reload require `workloadRef`. |
+| `spec.rollout.workloadRef` | Deployment or StatefulSet in the policy namespace. Required for restart, hot-reload, and annotated reload. |
+| `spec.rollout.timeout` | How long to wait for an annotated reload. Defaults to 5m. |
 | `spec.verification` | `secretKeys`, `http`, `mock`, or `none`. |
 | `spec.canary` | Optional pre-publish check: `sql` (connect and ping), `http`, `mock`, or `none`. |
 | `spec.dryRun` | When true, the controller writes a status preview and does not issue credentials or update the Secret. |
@@ -145,6 +147,8 @@ The validating webhook rejects a policy when:
 
 If the canary fails, the operator revokes the unused credential and leaves the target Secret unchanged.
 
+Annotate a Deployment or StatefulSet with `secret-rotator.io/reload=true` when the process reads the Secret only at startup. After the canary succeeds and the Secret is updated, the operator patches the pod template, waits until the rollout is ready, and respects a matching PodDisruptionBudget. The previous credential is revoked only after that readiness gate. Workloads without the annotation keep the configured `spec.rollout.strategy` behavior, including no restart when the strategy is `none`.
+
 During grace, the Secret contains both current and previous keys. Applications that read only `username`/`password` keep working.
 
 ## Metrics
@@ -160,7 +164,7 @@ The operator also writes JSON-lines audit events to stdout. Each event includes 
 
 ## Security defaults
 
-- The operator ClusterRole can manage RotationPolicies, Secrets, Deployments, and Events. It cannot delete Secrets.
+- The operator ClusterRole can manage RotationPolicies, Secrets, Deployments, StatefulSets, PodDisruptionBudgets, Pods, and Events. It cannot delete Secrets.
 - Logs and status store credential IDs, not passwords.
 - The validating webhook enforces namespace isolation and rejects aggressive cron schedules.
 - The mock provider is for tests and demos. Do not use it for production credentials.

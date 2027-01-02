@@ -20,12 +20,15 @@ import (
 	"context"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/controller-runtime/pkg/recorder"
 
 	rotationv1alpha1 "github.com/jakekiernan/secret-rotator/api/v1alpha1"
@@ -51,6 +54,9 @@ type RotationPolicyReconciler struct {
 // +kubebuilder:rbac:groups=rotation.secret-rotator.io,resources=rotationpolicies/finalizers,verbs=update
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;update;patch
 // +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;update;patch
+// +kubebuilder:rbac:groups=apps,resources=statefulsets,verbs=get;list;watch;update;patch
+// +kubebuilder:rbac:groups=policy,resources=poddisruptionbudgets,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 
@@ -112,6 +118,39 @@ func (r *RotationPolicyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&rotationv1alpha1.RotationPolicy{}).
+		Watches(&appsv1.Deployment{}, handler.EnqueueRequestsFromMapFunc(r.mapWorkload)).
+		Watches(&appsv1.StatefulSet{}, handler.EnqueueRequestsFromMapFunc(r.mapWorkload)).
 		Named("rotationpolicy").
 		Complete(r)
+}
+
+func (r *RotationPolicyReconciler) mapWorkload(ctx context.Context, obj client.Object) []reconcile.Request {
+	var policies rotationv1alpha1.RotationPolicyList
+	if err := r.List(ctx, &policies, client.InNamespace(obj.GetNamespace())); err != nil {
+		return nil
+	}
+	var reqs []reconcile.Request
+	for i := range policies.Items {
+		policy := &policies.Items[i]
+		ref := policy.Spec.Rollout.WorkloadRef
+		if ref == nil || ref.Name != obj.GetName() {
+			continue
+		}
+		kind := ref.Kind
+		if kind == "" {
+			kind = rotationv1alpha1.WorkloadDeployment
+		}
+		switch obj.(type) {
+		case *appsv1.Deployment:
+			if kind != rotationv1alpha1.WorkloadDeployment {
+				continue
+			}
+		case *appsv1.StatefulSet:
+			if kind != rotationv1alpha1.WorkloadStatefulSet {
+				continue
+			}
+		}
+		reqs = append(reqs, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(policy)})
+	}
+	return reqs
 }
