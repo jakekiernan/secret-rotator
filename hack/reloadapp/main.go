@@ -47,25 +47,43 @@ func main() {
 
 func runProbe(target string) {
 	var failed atomic.Int32
+	var warmed atomic.Bool
 	client := &http.Client{Timeout: 2 * time.Second}
 	go func() {
 		ticker := time.NewTicker(100 * time.Millisecond)
 		defer ticker.Stop()
 		for range ticker.C {
 			resp, err := client.Get(target)
-			if err != nil {
-				failed.Add(1)
+			ok := err == nil && resp.StatusCode == http.StatusOK
+			if resp != nil {
+				_ = resp.Body.Close()
+			}
+			if ok {
+				warmed.Store(true)
 				continue
 			}
-			if resp.StatusCode != http.StatusOK {
+			// Ignore startup misses until the target has answered once.
+			if warmed.Load() {
 				failed.Add(1)
 			}
-			_ = resp.Body.Close()
 		}
 	}()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	})
+	mux.HandleFunc("/ready", func(w http.ResponseWriter, _ *http.Request) {
+		if !warmed.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	})
+	mux.HandleFunc("/reset", func(w http.ResponseWriter, _ *http.Request) {
+		failed.Store(0)
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	})

@@ -420,6 +420,14 @@ spec:
 		_, err = utils.Run(exec.Command("kubectl", "rollout", "status", "deployment/reload-probe",
 			"-n", appNamespace, "--timeout=2m"))
 		Expect(err).NotTo(HaveOccurred())
+		Eventually(func(g Gomega) {
+			_, err := utils.Run(exec.Command("kubectl", "get", "--raw",
+				"/api/v1/namespaces/rotation-demo/services/reload-probe:8080/proxy/ready"))
+			g.Expect(err).NotTo(HaveOccurred())
+		}, 30*time.Second, 200*time.Millisecond).Should(Succeed())
+		_, err = utils.Run(exec.Command("kubectl", "get", "--raw",
+			"/api/v1/namespaces/rotation-demo/services/reload-probe:8080/proxy/reset"))
+		Expect(err).NotTo(HaveOccurred())
 
 		_, err = utils.Run(exec.Command("kubectl", "annotate", "rotationpolicy", "reload-db",
 			"-n", appNamespace, "secret-rotator.io/rotate-now=true", "--overwrite"))
