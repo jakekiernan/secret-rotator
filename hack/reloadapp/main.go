@@ -20,10 +20,13 @@ limitations under the License.
 package main
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"os"
+	"os/signal"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -40,9 +43,7 @@ func main() {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	})
-	if err := http.ListenAndServe(":8080", mux); err != nil {
-		os.Exit(1)
-	}
+	serve(mux)
 }
 
 func runProbe(target string) {
@@ -91,7 +92,22 @@ func runProbe(target string) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = fmt.Fprintf(w, "%d", failed.Load())
 	})
-	if err := http.ListenAndServe(":8080", mux); err != nil {
-		os.Exit(1)
-	}
+	serve(mux)
+}
+
+func serve(handler http.Handler) {
+	srv := &http.Server{Addr: ":8080", Handler: handler}
+	go func() {
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			os.Exit(1)
+		}
+	}()
+	ch := make(chan os.Signal, 1)
+	signal.Notify(ch, syscall.SIGTERM, syscall.SIGINT)
+	<-ch
+	// Keep serving while kube-proxy removes the terminating pod from Service endpoints.
+	time.Sleep(3 * time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_ = srv.Shutdown(ctx)
 }

@@ -94,9 +94,10 @@ spec:
 	})
 
 	AfterAll(func() {
+		_, _ = utils.Run(exec.Command("kubectl", "delete", "pdb,deploy,svc", "--all", "-n", appNamespace, "--ignore-not-found=true", "--timeout=1m"))
 		_, _ = utils.Run(exec.Command("kubectl", "delete", "ns", appNamespace, "--ignore-not-found=true", "--timeout=2m"))
-		_, _ = utils.Run(execMake("undeploy", "ignore-not-found=true"))
-		_, _ = utils.Run(execMake("uninstall", "ignore-not-found=true"))
+		_, _ = utils.Run(exec.Command("timeout", "2m", "make", "undeploy", "ignore-not-found=true"))
+		_, _ = utils.Run(exec.Command("timeout", "2m", "make", "uninstall", "ignore-not-found=true"))
 	})
 
 	It("bootstraps a synthetic credential and rotates it without writing secrets to status", func() {
@@ -267,7 +268,7 @@ spec:
       usernamePrefix: reload
   schedule:
     interval: 24h
-  gracePeriod: 2s
+  gracePeriod: 10s
   rollout:
     strategy: none
   canary:
@@ -314,7 +315,7 @@ spec:
       labels:
         app: reload-app
     spec:
-      terminationGracePeriodSeconds: 1
+      terminationGracePeriodSeconds: 10
       containers:
         - name: app
           image: %s
@@ -455,6 +456,6 @@ spec:
 		failures, err := utils.Run(exec.Command("kubectl", "get", "--raw",
 			"/api/v1/namespaces/rotation-demo/services/reload-probe:8080/proxy/failures"))
 		Expect(err).NotTo(HaveOccurred())
-		Expect(strings.TrimSpace(failures)).To(Equal("0"))
+		Expect(strings.TrimSpace(failures)).To(Equal("0"), "reload probe failures=%s", failures)
 	})
 })
