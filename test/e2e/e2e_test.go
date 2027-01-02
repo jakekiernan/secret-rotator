@@ -20,10 +20,8 @@ package e2e
 
 import (
 	"fmt"
-	"net/http"
 	"os/exec"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -96,7 +94,7 @@ spec:
 	})
 
 	AfterAll(func() {
-		_, _ = utils.Run(exec.Command("kubectl", "delete", "ns", appNamespace, "--ignore-not-found=true"))
+		_, _ = utils.Run(exec.Command("kubectl", "delete", "ns", appNamespace, "--ignore-not-found=true", "--timeout=2m"))
 		_, _ = utils.Run(execMake("undeploy", "ignore-not-found=true"))
 		_, _ = utils.Run(execMake("uninstall", "ignore-not-found=true"))
 	})
@@ -372,46 +370,56 @@ spec:
 			`{"spec":{"rollout":{"strategy":"none","workloadRef":{"kind":"Deployment","name":"reload-app"},"timeout":"2m"}}}`))
 		Expect(err).NotTo(HaveOccurred())
 
-		fwd := exec.Command("kubectl", "port-forward", "-n", appNamespace, "svc/reload-app", "18080:8080")
-		Expect(fwd.Start()).To(Succeed())
-		defer func() { _ = fwd.Process.Kill() }()
-
-		Eventually(func() error {
-			resp, err := http.Get("http://127.0.0.1:18080/healthz")
-			if err != nil {
-				return err
-			}
-			defer func() { _ = resp.Body.Close() }()
-			if resp.StatusCode != http.StatusOK {
-				return fmt.Errorf("status %d", resp.StatusCode)
-			}
-			return nil
-		}, 30*time.Second, 200*time.Millisecond).Should(Succeed())
-
-		var failed atomic.Int32
-		stop := make(chan struct{})
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			ticker := time.NewTicker(100 * time.Millisecond)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-stop:
-					return
-				case <-ticker.C:
-					resp, err := http.Get("http://127.0.0.1:18080/healthz")
-					if err != nil {
-						failed.Add(1)
-						continue
-					}
-					if resp.StatusCode != http.StatusOK {
-						failed.Add(1)
-					}
-					_ = resp.Body.Close()
-				}
-			}
-		}()
+		probe := fmt.Sprintf(`
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: reload-probe
+  namespace: rotation-demo
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: reload-probe
+  template:
+    metadata:
+      labels:
+        app: reload-probe
+    spec:
+      containers:
+        - name: probe
+          image: %s
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: PROBE_URL
+              value: http://reload-app.rotation-demo.svc:8080/healthz
+          ports:
+            - containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            periodSeconds: 1
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: reload-probe
+  namespace: rotation-demo
+spec:
+  selector:
+    app: reload-probe
+  ports:
+    - port: 8080
+      targetPort: 8080
+`, reloadAppImage)
+		cmd = exec.Command("kubectl", "apply", "-f", "-")
+		cmd.Stdin = strings.NewReader(probe)
+		_, err = utils.Run(cmd)
+		Expect(err).NotTo(HaveOccurred())
+		_, err = utils.Run(exec.Command("kubectl", "rollout", "status", "deployment/reload-probe",
+			"-n", appNamespace, "--timeout=2m"))
+		Expect(err).NotTo(HaveOccurred())
 
 		_, err = utils.Run(exec.Command("kubectl", "annotate", "rotationpolicy", "reload-db",
 			"-n", appNamespace, "secret-rotator.io/rotate-now=true", "--overwrite"))
@@ -432,12 +440,13 @@ spec:
 			g.Expect(stamp).NotTo(BeEmpty())
 		}, 3*time.Minute, 2*time.Second).Should(Succeed())
 
-		close(stop)
-		<-done
-		Expect(failed.Load()).To(Equal(int32(0)))
-
 		_, err = utils.Run(exec.Command("kubectl", "rollout", "status", "deployment/reload-app",
 			"-n", appNamespace, "--timeout=2m"))
 		Expect(err).NotTo(HaveOccurred())
+
+		failures, err := utils.Run(exec.Command("kubectl", "get", "--raw",
+			"/api/v1/namespaces/rotation-demo/services/reload-probe:8080/proxy/failures"))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(strings.TrimSpace(failures)).To(Equal("0"))
 	})
 })

@@ -16,14 +16,22 @@ limitations under the License.
 
 // Command reloadapp is a synthetic restart-only consumer. It reads PASSWORD
 // once at process start and serves /healthz only when that value is present.
+// PROBE_URL switches the process into an in-cluster availability probe.
 package main
 
 import (
+	"fmt"
 	"net/http"
 	"os"
+	"sync/atomic"
+	"time"
 )
 
 func main() {
+	if probeURL := os.Getenv("PROBE_URL"); probeURL != "" {
+		runProbe(probeURL)
+		return
+	}
 	if os.Getenv("PASSWORD") == "" {
 		os.Exit(1)
 	}
@@ -31,6 +39,39 @@ func main() {
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
+	})
+	if err := http.ListenAndServe(":8080", mux); err != nil {
+		os.Exit(1)
+	}
+}
+
+func runProbe(target string) {
+	var failed atomic.Int32
+	client := &http.Client{Timeout: 2 * time.Second}
+	go func() {
+		ticker := time.NewTicker(100 * time.Millisecond)
+		defer ticker.Stop()
+		for range ticker.C {
+			resp, err := client.Get(target)
+			if err != nil {
+				failed.Add(1)
+				continue
+			}
+			if resp.StatusCode != http.StatusOK {
+				failed.Add(1)
+			}
+			_ = resp.Body.Close()
+		}
+	}()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	})
+	mux.HandleFunc("/failures", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprintf(w, "%d", failed.Load())
 	})
 	if err := http.ListenAndServe(":8080", mux); err != nil {
 		os.Exit(1)
