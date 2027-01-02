@@ -20,6 +20,7 @@ package e2e
 
 import (
 	"fmt"
+	"os/exec"
 	"testing"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -28,7 +29,10 @@ import (
 	"github.com/jakekiernan/secret-rotator/test/utils"
 )
 
-var managerImage = "example.com/secret-rotator:e2e"
+var (
+	managerImage   = "example.com/secret-rotator:e2e"
+	reloadAppImage = "example.com/secret-rotator-reloadapp:e2e"
+)
 
 func TestE2E(t *testing.T) {
 	RegisterFailHandler(Fail)
@@ -45,4 +49,12 @@ var _ = BeforeSuite(func() {
 	By("loading the manager image into Kind")
 	err = utils.LoadImageToKindClusterWithName(managerImage)
 	Expect(err).NotTo(HaveOccurred(), "Failed to load the manager image into Kind")
+
+	By("building the restart-only reload app image")
+	_, err = utils.Run(exec.Command("docker", "build", "-t", reloadAppImage, "-f", "hack/reloadapp/Dockerfile", "."))
+	Expect(err).NotTo(HaveOccurred(), "Failed to build the reload app image")
+
+	By("loading the reload app image into Kind")
+	err = utils.LoadImageToKindClusterWithName(reloadAppImage)
+	Expect(err).NotTo(HaveOccurred(), "Failed to load the reload app image into Kind")
 })

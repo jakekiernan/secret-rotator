@@ -34,6 +34,9 @@ const (
 	AnnotationRotatedAt = "secret-rotator.io/rotated-at"
 	// AnnotationRestartedAt is written on a workload pod template to trigger a rolling restart.
 	AnnotationRestartedAt = "secret-rotator.io/restarted-at"
+	// AnnotationReload opts a Deployment or StatefulSet into readiness-gated rolling reload.
+	// Workloads that hot-reload mounted Secrets leave this annotation unset.
+	AnnotationReload = "secret-rotator.io/reload"
 
 	// ConditionReady is True when the policy is idle and the last rotation succeeded.
 	ConditionReady = "Ready"
@@ -41,6 +44,8 @@ const (
 	ConditionRotating = "Rotating"
 	// ConditionDegraded is True when verification failed and the previous credential was restored.
 	ConditionDegraded = "Degraded"
+	// ConditionReloaded is True when an annotated workload finished its readiness-gated reload.
+	ConditionReloaded = "Reloaded"
 
 	// PhaseIdle means no rotation is in progress.
 	PhaseIdle = "Idle"
@@ -70,6 +75,14 @@ const (
 	RolloutHotReload RolloutStrategy = "hotReload"
 	// RolloutNone skips workload mutation. Use only when the app watches the Secret.
 	RolloutNone RolloutStrategy = "none"
+
+	// WorkloadDeployment is the default reload target kind.
+	WorkloadDeployment = "Deployment"
+	// WorkloadStatefulSet reloads a StatefulSet when the workload is annotated.
+	WorkloadStatefulSet = "StatefulSet"
+
+	// DefaultReloadTimeout is how long the operator waits for an annotated reload.
+	DefaultReloadTimeout = "5m"
 
 	// ProbeNone skips verification. Not recommended.
 	ProbeNone ProbeType = "none"
@@ -253,14 +266,14 @@ type ScheduleSpec struct {
 	Cron string `json:"cron,omitempty"`
 }
 
-// WorkloadRef identifies a Deployment to restart or annotate.
+// WorkloadRef identifies a Deployment or StatefulSet to restart or annotate.
 type WorkloadRef struct {
-	// kind of workload. Only Deployment is supported in v1.
-	// +kubebuilder:validation:Enum=Deployment
+	// kind of workload. Deployment or StatefulSet.
+	// +kubebuilder:validation:Enum=Deployment;StatefulSet
 	// +kubebuilder:default=Deployment
 	Kind string `json:"kind,omitempty"`
 
-	// name of the Deployment in the policy namespace.
+	// name of the workload in the policy namespace.
 	// +kubebuilder:validation:MinLength=1
 	Name string `json:"name"`
 }
@@ -271,13 +284,19 @@ type RolloutSpec struct {
 	// +kubebuilder:default=rollingRestart
 	Strategy RolloutStrategy `json:"strategy,omitempty"`
 
-	// workloadRef is required for rollingRestart and hotReload.
+	// workloadRef is required for rollingRestart and hotReload, and for
+	// annotation-driven reload of a restart-only workload.
 	// +optional
 	WorkloadRef *WorkloadRef `json:"workloadRef,omitempty"`
 
 	// hotReloadAnnotation defaults to secret-rotator.io/rotated-at.
 	// +optional
 	HotReloadAnnotation string `json:"hotReloadAnnotation,omitempty"`
+
+	// timeout is how long to wait for an annotated workload reload to become ready.
+	// Defaults to 5m. A timeout restores the previous credential.
+	// +optional
+	Timeout metav1.Duration `json:"timeout,omitempty"`
 }
 
 // HTTPProbeSpec configures an HTTP health check.
@@ -429,6 +448,10 @@ type RotationPolicyStatus struct {
 	// verificationStartedAt is when the current verification window began.
 	// +optional
 	VerificationStartedAt *metav1.Time `json:"verificationStartedAt,omitempty"`
+
+	// reloadStartedAt is when the operator began an annotated workload reload.
+	// +optional
+	ReloadStartedAt *metav1.Time `json:"reloadStartedAt,omitempty"`
 
 	// lastError is a sanitized error string with no secret material.
 	// +optional

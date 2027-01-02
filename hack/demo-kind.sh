@@ -60,6 +60,18 @@ spec:
             - {name: POSTGRES_DB, value: payments}
           ports:
             - containerPort: 5432
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "postgres", "-d", "payments"]
+            periodSeconds: 2
+            timeoutSeconds: 3
+            failureThreshold: 30
+          startupProbe:
+            exec:
+              command: ["pg_isready", "-U", "postgres", "-d", "payments"]
+            periodSeconds: 2
+            timeoutSeconds: 3
+            failureThreshold: 30
 ---
 apiVersion: v1
 kind: Service
@@ -109,6 +121,9 @@ EOF
 
 kubectl -n demo rollout status deploy/postgres --timeout=180s
 kubectl -n vault rollout status deploy/vault --timeout=180s
+# Deployment rollout can succeed before Postgres accepts TCP. Wait for Ready,
+# then poll a real connection before Vault creates the database object.
+kubectl -n demo wait --for=condition=Ready pod -l app=postgres --timeout=180s
 
 echo "configuring Vault database engine with synthetic admin credentials"
 kubectl create clusterrolebinding vault-auth-delegator \
@@ -126,6 +141,21 @@ if ! kubectl -n vault exec deploy/vault -- wget -q -O- --timeout=3 http://vault.
   VAULT_ADDR_FOR_OPERATOR="http://${VAULT_POD_IP}:8200"
   APISERVER_IP="$(kubectl get endpoints kubernetes -o jsonpath='{.subsets[0].addresses[0].ip}')"
   KUBE_HOST="https://${APISERVER_IP}:6443"
+fi
+
+echo "waiting for Postgres to accept connections on ${PG_HOST}:5432"
+pg_ready=false
+for i in $(seq 1 60); do
+  if kubectl -n demo exec deploy/postgres -- pg_isready -h "$PG_HOST" -p 5432 -U postgres -d payments >/dev/null 2>&1; then
+    pg_ready=true
+    break
+  fi
+  sleep 2
+done
+if [ "$pg_ready" != "true" ]; then
+  echo "postgres did not accept connections on ${PG_HOST}:5432"
+  kubectl -n demo get pod -l app=postgres -o wide
+  exit 1
 fi
 
 kubectl -n vault exec -i deploy/vault -- env \
